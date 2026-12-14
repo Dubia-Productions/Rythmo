@@ -18,7 +18,9 @@
 #include <unordered_set>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <cerrno>
@@ -1090,14 +1092,24 @@ Line& DetxDocument::add_line(const std::string& role_id, int track, const Timeco
     append_child(*line, std::move(leave));
     XmlNode* created = nullptr;
     const auto start_frames = in.to_frames(fps_);
+    auto event_frames = [&](const XmlNode& ev) -> std::optional<std::int64_t> {
+        const auto n = local_name(ev.name);
+        try {
+            if (n == "line") {
+                if (const auto* sign = ev.first_child("lipsync")) return get_timecode(*sign)->to_frames(fps_);
+                return std::nullopt;
+            }
+            if (n == "loop" || n == "shot") return get_timecode(ev)->to_frames(fps_);
+        } catch (...) {}
+        return std::nullopt;
+    };
     auto insertion = container->content.end();
     for (auto it = container->content.begin(); it != container->content.end(); ++it) {
         if (it->kind != XmlPart::Kind::Element || !it->element) continue;
-        const auto name = local_name(it->element->name);
-        if (name != "line" && name != "loop" && name != "shot") continue;
-        try {
-            if (get_timecode(*it->element)->to_frames(fps_) > start_frames) { insertion = it; break; }
-        } catch (...) { /* Leave malformed existing events untouched. */ }
+        if (const auto ef = event_frames(*it->element); ef && *ef > start_frames) {
+            insertion = it;
+            break;
+        }
     }
     created = line.get();
     XmlPart child(*line);
@@ -1130,7 +1142,8 @@ bool DetxDocument::add_shot_marker(const Timecode& timecode) {
         const auto name = local_name(it->element->name);
         if (name != "line" && name != "loop" && name != "shot") continue;
         try {
-            if (get_timecode(*it->element)->to_frames(fps_) > target_frames) {
+            const XmlNode* tc_node = (name == "line") ? it->element->first_child("lipsync") : it->element.get();
+            if (tc_node && get_timecode(*tc_node)->to_frames(fps_) > target_frames) {
                 insertion = it;
                 break;
             }
@@ -1146,10 +1159,550 @@ bool DetxDocument::add_shot_marker(const Timecode& timecode) {
     });
 }
 
+std::size_t DetxDocument::clear_shot_markers() {
+    std::size_t removed = 0;
+    std::function<void(XmlNode&)> purge = [&](XmlNode& node) {
+        for (auto it = node.content.begin(); it != node.content.end();) {
+            if (it->kind == XmlPart::Kind::Element && it->element) {
+                const auto name = local_name(it->element->name);
+                if (name == "shot") {
+                    it = node.content.erase(it);
+                    ++removed;
+                    continue;
+                }
+                if (name != "text" && name != "line") purge(*it->element);
+            }
+            ++it;
+        }
+    };
+    purge(*body_);
+    if (removed > 0) read_body();
+    return removed;
+}
+
+std::size_t DetxDocument::set_marker_timecode(std::size_t marker_index, const Timecode& timecode) {
+    if (marker_index >= markers_.size()) throw std::out_of_range("marker index out of range");
+    XmlNode* target_node = markers_[marker_index].element;
+    if (!target_node) throw std::invalid_argument("marker is detached from DetX document");
+    const auto target_frames = timecode.to_frames(fps_);
+    const std::string kind = markers_[marker_index].kind;
+
+    // Prevent duplicate shot marker on the exact same frame
+    for (std::size_t i = 0; i < markers_.size(); ++i) {
+        if (i == marker_index || markers_[i].kind != kind) continue;
+        try {
+            if (markers_[i].timecode.to_frames(fps_) == target_frames) {
+                return marker_index;
+            }
+        } catch (...) {}
+    }
+
+    target_node->set_attribute(target_node->attribute("timecode") ? "timecode" : "tc", timecode.format());
+
+    // Re-position inside container so body events remain strictly sorted
+    auto* container = body_->first_child("rythmo");
+    if (!container) container = body_;
+    auto current_it = std::find_if(container->content.begin(), container->content.end(), [&](const XmlPart& part) {
+        return part.kind == XmlPart::Kind::Element && part.element.get() == target_node;
+    });
+    if (current_it != container->content.end()) {
+        XmlPart extracted = std::move(*current_it);
+        container->content.erase(current_it);
+        auto insertion = container->content.end();
+        for (auto it = container->content.begin(); it != container->content.end(); ++it) {
+            if (it->kind != XmlPart::Kind::Element || !it->element) continue;
+            const auto name = local_name(it->element->name);
+            if (name != "line" && name != "loop" && name != "shot") continue;
+            try {
+                const XmlNode* tc_node = (name == "line") ? it->element->first_child("lipsync") : it->element.get();
+                if (tc_node && get_timecode(*tc_node)->to_frames(fps_) > target_frames) {
+                    insertion = it;
+                    break;
+                }
+            } catch (...) {}
+        }
+        container->content.insert(insertion, std::move(extracted));
+    }
+
+    read_body();
+    for (std::size_t i = 0; i < markers_.size(); ++i) {
+        if (markers_[i].element == target_node) return i;
+    }
+    return marker_index;
+}
+
+bool DetxDocument::remove_marker(std::size_t marker_index) {
+    if (marker_index >= markers_.size()) return false;
+    XmlNode* target_node = markers_[marker_index].element;
+    if (!target_node || !erase_child(*body_, target_node)) return false;
+    read_body();
+    return true;
+}
+
+std::size_t DetxDocument::add_shot_markers_batch(const std::vector<Timecode>& timecodes, bool clear_existing_shots) {
+    if (clear_existing_shots) {
+        std::function<void(XmlNode&)> purge = [&](XmlNode& node) {
+            for (auto it = node.content.begin(); it != node.content.end();) {
+                if (it->kind == XmlPart::Kind::Element && it->element) {
+                    const auto name = local_name(it->element->name);
+                    if (name == "shot") {
+                        it = node.content.erase(it);
+                        continue;
+                    }
+                    if (name != "text" && name != "line") purge(*it->element);
+                }
+                ++it;
+            }
+        };
+        purge(*body_);
+        read_body();
+    }
+    if (timecodes.empty()) return 0;
+
+    std::unordered_set<std::int64_t> existing_frames;
+    existing_frames.reserve(markers_.size() + timecodes.size());
+    for (const auto& marker : markers_) {
+        if (marker.kind == "shot") {
+            try { existing_frames.insert(marker.timecode.to_frames(fps_)); } catch (...) {}
+        }
+    }
+
+    struct PendingShot {
+        std::int64_t frames{};
+        Timecode tc;
+    };
+    std::vector<PendingShot> sorted_shots;
+    sorted_shots.reserve(timecodes.size());
+    for (const auto& tc : timecodes) {
+        const auto frames = tc.to_frames(fps_);
+        if (existing_frames.insert(frames).second) {
+            sorted_shots.push_back({frames, tc});
+        }
+    }
+    if (sorted_shots.empty()) return 0;
+    std::sort(sorted_shots.begin(), sorted_shots.end(), [](const PendingShot& a, const PendingShot& b) {
+        return a.frames < b.frames;
+    });
+
+    auto* container = body_->first_child("rythmo");
+    if (!container) container = body_;
+
+    std::vector<XmlPart> merged;
+    merged.reserve(container->content.size() + sorted_shots.size());
+    std::size_t shot_idx = 0;
+
+    auto emit_shot = [&](const PendingShot& item) {
+        auto shot = std::make_unique<XmlNode>("shot");
+        shot->set_attribute("timecode", item.tc.format());
+        XmlPart part(*shot);
+        part.element = std::move(shot);
+        merged.push_back(std::move(part));
+    };
+
+    for (auto& existing_part : container->content) {
+        if (existing_part.kind == XmlPart::Kind::Element && existing_part.element) {
+            const auto name = local_name(existing_part.element->name);
+            if (name == "line" || name == "loop" || name == "shot") {
+                try {
+                    const XmlNode* tc_node = (name == "line")
+                        ? existing_part.element->first_child("lipsync")
+                        : existing_part.element.get();
+                    if (tc_node) {
+                        const auto existing_tc = get_timecode(*tc_node)->to_frames(fps_);
+                        while (shot_idx < sorted_shots.size() && sorted_shots[shot_idx].frames < existing_tc) {
+                            emit_shot(sorted_shots[shot_idx++]);
+                        }
+                    }
+                } catch (...) {}
+            }
+        }
+        merged.push_back(std::move(existing_part));
+    }
+    while (shot_idx < sorted_shots.size()) {
+        emit_shot(sorted_shots[shot_idx++]);
+    }
+    container->content = std::move(merged);
+    read_body();
+    return sorted_shots.size();
+}
+
+std::size_t DetxDocument::remove_track_lines(int track) {
+    if (track < 0 || track > 3) throw std::invalid_argument("track must be between 0 and 3");
+    std::size_t removed = 0;
+    std::function<void(XmlNode&)> purge = [&](XmlNode& node) {
+        for (auto it = node.content.begin(); it != node.content.end();) {
+            if (it->kind == XmlPart::Kind::Element && it->element) {
+                const auto name = local_name(it->element->name);
+                if (name == "line") {
+                    const auto track_val = attribute_or(*it->element, "track", "0");
+                    int parsed = -1;
+                    const auto res = std::from_chars(track_val.data(), track_val.data() + track_val.size(), parsed);
+                    if (res.ec == std::errc{} && res.ptr == track_val.data() + track_val.size() && parsed == track) {
+                        it = node.content.erase(it);
+                        ++removed;
+                        continue;
+                    }
+                } else if (name != "text") {
+                    purge(*it->element);
+                }
+            }
+            ++it;
+        }
+    };
+    purge(*body_);
+    if (removed > 0) read_body();
+    return removed;
+}
+
+std::size_t DetxDocument::add_lines_batch(const std::vector<SyncLineSpec>& specs, bool replace_track_lines, int target_track) {
+    if (replace_track_lines && target_track >= 0 && target_track <= 3) {
+        remove_track_lines(target_track);
+    }
+    if (specs.empty()) return 0;
+
+    std::unordered_set<std::string> valid_roles;
+    for (const auto& role : roles_) valid_roles.insert(role.id);
+
+    auto write_text_node = [](XmlNode& text_node, const std::string& text) {
+        text_node.content.clear();
+        std::size_t start = 0;
+        while (true) {
+            const auto newline = text.find('\n', start);
+            const auto end = newline == std::string::npos ? text.size() : newline;
+            if (end > start || text_node.content.empty()) text_node.content.emplace_back(text.substr(start, end - start));
+            if (newline == std::string::npos) break;
+            auto br = std::make_unique<XmlNode>("br");
+            text_node.content.emplace_back(*br);
+            text_node.content.back().element = std::move(br);
+            start = newline + 1;
+        }
+    };
+
+    struct PendingLine {
+        std::int64_t start_frames{};
+        std::unique_ptr<XmlNode> node;
+    };
+    std::vector<PendingLine> pending;
+    pending.reserve(specs.size());
+
+    for (const auto& spec : specs) {
+        if (spec.track < 0 || spec.track > 3) throw std::invalid_argument("track must be between 0 and 3");
+        if (!spec.role_id.empty() && !valid_roles.count(spec.role_id))
+            throw std::invalid_argument("role id is not present in this document");
+        if (spec.segments.empty()) continue;
+
+        const auto line_in_frames = spec.segments.front().start.to_frames(fps_);
+        const auto line_out_frames = spec.segments.back().end.to_frames(fps_);
+        if (line_in_frames >= line_out_frames) continue;
+
+        auto line = std::make_unique<XmlNode>("line");
+        line->set_attribute("role", spec.role_id);
+        line->set_attribute("track", std::to_string(spec.track));
+
+        auto enter = std::make_unique<XmlNode>("lipsync");
+        enter->set_attribute("timecode", spec.segments.front().start.format());
+        enter->set_attribute("type", "in_open");
+        append_child(*line, std::move(enter));
+
+        std::int64_t cursor_frames = line_in_frames;
+        for (std::size_t i = 0; i < spec.segments.size(); ++i) {
+            const auto& seg = spec.segments[i];
+            if (i > 0) {
+                auto split_frame = std::max(cursor_frames + 1, seg.start.to_frames(fps_));
+                if (split_frame >= line_out_frames) {
+                    // Append remaining text to previous <text> node if frame space is exhausted
+                    for (auto it = line->content.rbegin(); it != line->content.rend(); ++it) {
+                        if (it->kind == XmlPart::Kind::Element && it->element && local_name(it->element->name) == "text") {
+                            std::string existing;
+                            gather_text(*it->element, existing);
+                            if (!existing.empty() && existing.back() != ' ' && !seg.text.empty() && seg.text.front() != ' ')
+                                existing.push_back(' ');
+                            existing += seg.text;
+                            write_text_node(*it->element, existing);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                auto mid = std::make_unique<XmlNode>("lipsync");
+                mid->set_attribute("timecode", Timecode::from_frames(split_frame, fps_).format());
+                mid->set_attribute("type", "mpb");
+                mid->set_attribute("link", "on");
+                append_child(*line, std::move(mid));
+                cursor_frames = split_frame;
+            }
+            auto text_node = std::make_unique<XmlNode>("text");
+            write_text_node(*text_node, seg.text);
+            append_child(*line, std::move(text_node));
+        }
+
+        auto leave = std::make_unique<XmlNode>("lipsync");
+        leave->set_attribute("timecode", spec.segments.back().end.format());
+        leave->set_attribute("type", "out_open");
+        append_child(*line, std::move(leave));
+
+        pending.push_back({line_in_frames, std::move(line)});
+    }
+
+    if (pending.empty()) return 0;
+    std::stable_sort(pending.begin(), pending.end(), [](const PendingLine& a, const PendingLine& b) {
+        return a.start_frames < b.start_frames;
+    });
+
+    auto* container = body_->first_child("rythmo");
+    if (!container) container = body_;
+
+    std::vector<XmlPart> merged;
+    merged.reserve(container->content.size() + pending.size());
+    std::size_t idx = 0;
+
+    auto emit_line = [&](PendingLine& item) {
+        XmlPart part(*item.node);
+        part.element = std::move(item.node);
+        merged.push_back(std::move(part));
+    };
+
+    for (auto& existing_part : container->content) {
+        if (existing_part.kind == XmlPart::Kind::Element && existing_part.element) {
+            const auto name = local_name(existing_part.element->name);
+            if (name == "line" || name == "loop" || name == "shot") {
+                try {
+                    const XmlNode* tc_node = (name == "line")
+                        ? existing_part.element->first_child("lipsync")
+                        : existing_part.element.get();
+                    if (tc_node) {
+                        const auto existing_tc = get_timecode(*tc_node)->to_frames(fps_);
+                        while (idx < pending.size() && pending[idx].start_frames < existing_tc) {
+                            emit_line(pending[idx++]);
+                        }
+                    }
+                } catch (...) {}
+            }
+        }
+        merged.push_back(std::move(existing_part));
+    }
+    while (idx < pending.size()) {
+        emit_line(pending[idx++]);
+    }
+    container->content = std::move(merged);
+    read_body();
+    return pending.size();
+}
+
 void DetxDocument::remove_line(Line& line) {
     if (!line.element || !erase_child(*body_, line.element))
         throw std::invalid_argument("line is not attached to this DetX document");
     read_body();
+}
+
+bool DetxDocument::remove_line_segment(std::size_t line_index, std::size_t first_segment, std::size_t segment_count) {
+    if (line_index >= lines_.size() || segment_count == 0) return false;
+    Line& target = lines_[line_index];
+    const std::size_t total = target.text_segments.size();
+    if (total <= 1 || (first_segment == 0 && segment_count >= total)) {
+        remove_line(target);
+        return true;
+    }
+    if (first_segment >= total) return false;
+    const std::size_t end_segment = std::min(total, first_segment + segment_count);
+
+    const std::string role_id = target.role_id;
+    const int track = std::clamp(target.track, 0, 3);
+    const Timecode fallback_in = target.lipsyncs.empty() ? Timecode{0, 0, 0, 0} : target.lipsyncs.front().timecode;
+    const Timecode fallback_out = target.lipsyncs.empty() ? Timecode::from_frames(2, fps_) : target.lipsyncs.back().timecode;
+
+    auto collect_range = [&](std::size_t from, std::size_t to) -> std::optional<SyncLineSpec> {
+        SyncLineSpec spec;
+        spec.role_id = role_id;
+        spec.track = track;
+        for (std::size_t i = from; i < to; ++i) {
+            const auto& seg = target.text_segments[i];
+            const Timecode s = seg.start.value_or(fallback_in);
+            const Timecode e = seg.end.value_or(fallback_out);
+            if (e.to_frames(fps_) <= s.to_frames(fps_)) continue;
+            spec.segments.push_back({seg.text, s, e});
+        }
+        if (spec.segments.empty()) return std::nullopt;
+        return spec;
+    };
+
+    std::vector<SyncLineSpec> survivors;
+    if (first_segment > 0) {
+        if (auto left = collect_range(0, first_segment)) survivors.push_back(std::move(*left));
+    }
+    if (end_segment < total) {
+        if (auto right = collect_range(end_segment, total)) survivors.push_back(std::move(*right));
+    }
+
+    remove_line(target);
+    if (!survivors.empty()) {
+        add_lines_batch(survivors, false, -1);
+    }
+    return true;
+}
+
+void DetxDocument::set_lines_track(const std::vector<std::size_t>& line_indices, int target_track) {
+    const int clamped = std::clamp(target_track, 0, 3);
+    const std::string track_str = std::to_string(clamped);
+    for (std::size_t idx : line_indices) {
+        if (idx >= lines_.size()) continue;
+        lines_[idx].track = clamped;
+        if (lines_[idx].element) lines_[idx].element->set_attribute("track", track_str);
+    }
+}
+
+std::vector<std::size_t> DetxDocument::move_lines(const std::vector<std::size_t>& line_indices,
+                                                  std::int64_t frame_delta,
+                                                  int track_delta,
+                                                  int explicit_target_track) {
+    if (line_indices.empty()) return {};
+    std::vector<XmlNode*> tracked_nodes;
+    tracked_nodes.reserve(line_indices.size());
+
+    std::int64_t min_start_frame = std::numeric_limits<std::int64_t>::max();
+    for (std::size_t idx : line_indices) {
+        if (idx >= lines_.size() || !lines_[idx].element) continue;
+        tracked_nodes.push_back(lines_[idx].element);
+        for (const auto& sign : lines_[idx].lipsyncs) {
+            min_start_frame = std::min(min_start_frame, sign.timecode.to_frames(fps_));
+        }
+    }
+    if (tracked_nodes.empty()) return {};
+    if (min_start_frame != std::numeric_limits<std::int64_t>::max() && min_start_frame + frame_delta < 0) {
+        frame_delta = -min_start_frame;
+    }
+
+    for (std::size_t idx : line_indices) {
+        if (idx >= lines_.size() || !lines_[idx].element) continue;
+        auto& ln = lines_[idx];
+        const int next_track = (explicit_target_track >= 0)
+            ? std::clamp(explicit_target_track, 0, 3)
+            : std::clamp(ln.track + track_delta, 0, 3);
+        ln.track = next_track;
+        ln.element->set_attribute("track", std::to_string(next_track));
+
+        if (frame_delta != 0) {
+            for (auto& sign : ln.lipsyncs) {
+                if (!sign.element) continue;
+                const auto next_f = std::max<std::int64_t>(0, sign.timecode.to_frames(fps_) + frame_delta);
+                const Timecode next_tc = Timecode::from_frames(next_f, fps_);
+                sign.element->set_attribute(sign.element->attribute("timecode") ? "timecode" : "tc", next_tc.format());
+            }
+        }
+    }
+
+    if (frame_delta != 0) {
+        auto* container = body_->first_child("rythmo");
+        if (!container) container = body_;
+        auto event_f = [&](const XmlPart& part) -> std::optional<std::int64_t> {
+            if (part.kind != XmlPart::Kind::Element || !part.element) return std::nullopt;
+            const auto n = local_name(part.element->name);
+            try {
+                if (n == "line") {
+                    if (const auto* s = part.element->first_child("lipsync")) return get_timecode(*s)->to_frames(fps_);
+                } else if (n == "loop" || n == "shot") {
+                    return get_timecode(*part.element)->to_frames(fps_);
+                }
+            } catch (...) {}
+            return std::nullopt;
+        };
+
+        std::vector<std::size_t> event_positions;
+        std::vector<std::pair<std::int64_t, XmlPart>> extracted_events;
+        for (std::size_t i = 0; i < container->content.size(); ++i) {
+            if (const auto ef = event_f(container->content[i])) {
+                event_positions.push_back(i);
+                extracted_events.emplace_back(*ef, std::move(container->content[i]));
+            }
+        }
+        std::stable_sort(extracted_events.begin(), extracted_events.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (std::size_t k = 0; k < event_positions.size(); ++k) {
+            container->content[event_positions[k]] = std::move(extracted_events[k].second);
+        }
+        read_body();
+    }
+
+    std::vector<std::size_t> updated_indices;
+    updated_indices.reserve(tracked_nodes.size());
+    for (XmlNode* node : tracked_nodes) {
+        for (std::size_t i = 0; i < lines_.size(); ++i) {
+            if (lines_[i].element == node) {
+                updated_indices.push_back(i);
+                break;
+            }
+        }
+    }
+    return updated_indices;
+}
+
+int DetxDocument::merge_lines(const std::vector<std::size_t>& line_indices) {
+    std::vector<std::size_t> valid;
+    for (std::size_t idx : line_indices) {
+        if (idx < lines_.size() && lines_[idx].element && !lines_[idx].lipsyncs.empty()) {
+            valid.push_back(idx);
+        }
+    }
+    std::sort(valid.begin(), valid.end());
+    valid.erase(std::unique(valid.begin(), valid.end()), valid.end());
+    if (valid.empty()) return -1;
+
+    // Single split line -> collapse internal segments into one smooth block
+    if (valid.size() == 1 && lines_[valid[0]].text_segments.size() <= 1) {
+        return static_cast<int>(valid[0]);
+    }
+
+    std::sort(valid.begin(), valid.end(), [&](std::size_t a, std::size_t b) {
+        return lines_[a].lipsyncs.front().timecode.to_frames(fps_) <
+               lines_[b].lipsyncs.front().timecode.to_frames(fps_);
+    });
+
+    const std::string role_id = lines_[valid.front()].role_id;
+    const int track = std::clamp(lines_[valid.front()].track, 0, 3);
+    std::int64_t min_f = std::numeric_limits<std::int64_t>::max();
+    std::int64_t max_f = 0;
+    std::string combined_text;
+
+    for (std::size_t idx : valid) {
+        const auto& ln = lines_[idx];
+        min_f = std::min(min_f, ln.lipsyncs.front().timecode.to_frames(fps_));
+        max_f = std::max(max_f, ln.lipsyncs.back().timecode.to_frames(fps_));
+        std::string trimmed = ln.text;
+        while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.erase(trimmed.begin());
+        while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.pop_back();
+        if (!trimmed.empty()) {
+            if (!combined_text.empty()) combined_text.push_back(' ');
+            combined_text += trimmed;
+        }
+    }
+    if (max_f <= min_f) max_f = min_f + 2;
+
+    // Erase in descending index order
+    std::vector<std::size_t> desc = valid;
+    std::sort(desc.rbegin(), desc.rend());
+    for (std::size_t idx : desc) {
+        if (idx < lines_.size() && lines_[idx].element) {
+            erase_child(*body_, lines_[idx].element);
+        }
+    }
+    read_body();
+
+    const Timecode in_tc = Timecode::from_frames(min_f, fps_);
+    const Timecode out_tc = Timecode::from_frames(max_f, fps_);
+    SyncLineSpec merged_spec;
+    merged_spec.role_id = role_id;
+    merged_spec.track = track;
+    merged_spec.segments.push_back({combined_text, in_tc, out_tc});
+    add_lines_batch({merged_spec}, false, -1);
+
+    for (std::size_t i = 0; i < lines_.size(); ++i) {
+        if (lines_[i].track == track && !lines_[i].lipsyncs.empty() &&
+            lines_[i].lipsyncs.front().timecode == in_tc &&
+            lines_[i].text == combined_text) {
+            return static_cast<int>(i);
+        }
+    }
+    return 0;
 }
 
 Role& DetxDocument::add_role(const std::string& id, const std::string& name, const std::string& color) {

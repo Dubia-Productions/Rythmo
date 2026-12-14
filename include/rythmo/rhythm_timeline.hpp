@@ -48,7 +48,31 @@ public:
     void commitOrCancelEdit(bool commit);
     bool isEditingText() const noexcept { return editing_line_ >= 0; }
     void setDeleteHandler(std::function<void(int)> handler);
+    void setDeleteSegmentHandler(std::function<void(int, std::size_t, std::size_t)> handler);
+    void setCopyHandler(std::function<void(bool)> handler);
+    void setCutHandler(std::function<void(bool)> handler);
+    void setPasteAtHandler(std::function<void(int, qint64)> handler);
+    void setDuplicateHandler(std::function<void(bool)> handler);
+    void setCanPasteHandler(std::function<bool()> handler);
+    void setMoveLinesHandler(std::function<std::vector<int>(const std::vector<int>&, qint64, int, int)> handler);
+    void setMergeHandler(std::function<void()> handler);
+    void setAssignRoleHandler(std::function<void(const std::string&)> handler);
+    void setTrimToPlayheadHandler(std::function<void(bool)> handler);
+    void setMarkerMoveHandler(std::function<int(int, qint64)> handler);
+    void setMarkerDeleteHandler(std::function<void(int)> handler);
+    void setClearAllShotsHandler(std::function<void()> handler);
+    void updateMarkersCache();
+    void updateLinesTrackFast(const std::vector<int>& indices, int explicit_track);
+    void selectAllCues();
+    std::vector<int> allSelectedLines() const;
+    int selectedMarker() const noexcept { return selected_marker_; }
+    void clearMarkerSelection();
     void setSelection(int line_index, int track);
+    void setExtraSelectedLines(std::vector<int> line_indices);
+    const std::vector<int>& extraSelectedLines() const noexcept { return extra_selected_lines_; }
+    int selectedCue() const noexcept { return selected_cue_; }
+    int selectedLineCueCount() const noexcept;
+    std::pair<std::size_t, std::size_t> selectedCueSegmentRange() const noexcept;
     void copyDisplayStateFrom(const RhythmTimelineWidget& other);
     void setPlayheadHandler(std::function<void(qint64)> handler);
     void setPlayheadDragHandler(std::function<void(bool)> handler);
@@ -142,10 +166,16 @@ private:
     qint64 playhead_ms_{};
     int selected_line_{-1};
     int selected_cue_{-1};
+    std::vector<int> extra_selected_lines_;
     int selected_track_{};
     int hovered_line_{-1};
     int hovered_edge_line_{-1};
     int hovered_edge_sign_{-1};
+    int hovered_marker_{-1};
+    int selected_marker_{-1};
+    int dragging_marker_{-1};
+    int marker_drag_start_x_{};
+    qint64 marker_drag_start_ms_{};
     bool hovered_playhead_{};
     std::function<void(int, int)> selection_handler_;
     std::function<void(int, qint64)> insert_at_handler_;
@@ -158,6 +188,19 @@ private:
     std::function<void(int, int)> edit_handler_;
     std::function<void(int, std::size_t, std::size_t, const QString&)> text_edit_handler_;
     std::function<void(int)> delete_handler_;
+    std::function<void(int, std::size_t, std::size_t)> delete_segment_handler_;
+    std::function<void(bool)> copy_handler_;
+    std::function<void(bool)> cut_handler_;
+    std::function<void(int, qint64)> paste_at_handler_;
+    std::function<void(bool)> duplicate_handler_;
+    std::function<bool()> can_paste_handler_;
+    std::function<std::vector<int>(const std::vector<int>&, qint64, int, int)> move_lines_handler_;
+    std::function<void()> merge_handler_;
+    std::function<void(const std::string&)> assign_role_handler_;
+    std::function<void(bool)> trim_to_playhead_handler_;
+    std::function<int(int, qint64)> marker_move_handler_;
+    std::function<void(int)> marker_delete_handler_;
+    std::function<void()> clear_all_shots_handler_;
     int resizing_line_{-1};
     int resizing_sign_{-1};
     int selected_edge_line_{-1};
@@ -172,6 +215,24 @@ private:
     int pending_click_edit_line_{-1};
     int pending_click_edit_cue_{-1};
     QPoint pending_click_pos_;
+    bool pending_group_click_narrow_{};
+
+    // Rubber-band box selection & multi-cue drag state
+    bool rubber_band_active_{};
+    bool rubber_band_additive_{};
+    QPoint rubber_band_origin_;
+    QPoint rubber_band_current_;
+    std::vector<int> rubber_band_base_selection_;
+
+    bool cue_drag_armed_{};
+    bool cue_drag_started_{};
+    QPoint cue_drag_press_pos_;
+    int cue_drag_origin_track_{};
+    int cue_drag_last_track_{};
+    qint64 cue_drag_anchor_start_ms_{};
+    qint64 cue_drag_applied_ms_{};
+    bool magnetic_snap_enabled_{true};
+    qint64 active_snap_ms_{-1};
     QFont text_font_;
     QFont ruler_font_;
     QFont role_font_;
@@ -219,6 +280,8 @@ private:
     int lineAtPosition(int x, int y) const;
     std::pair<int, int> cueAtPosition(int x, int y) const;
     std::pair<int, int> edgeAtPosition(int x, int y) const;
+    int shotMarkerAtPosition(int x, int y, bool top_handle_only) const;
+    qint64 snapPositionMs(qint64 raw_ms, int exclude_line, bool bypass_snap, qint64* out_snap_indicator = nullptr) const;
     QRectF cueBlockRectF(const CachedCue& cue, int track) const;
     QRectF cueTextRectF(const QRectF& block) const;
     int uniformPixelSize(int block_height, int row_count) const;

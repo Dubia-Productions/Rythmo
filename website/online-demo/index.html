@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rythmo Online Demo — Studio de bande rythmo local</title>
+  <meta name="description" content="Créez votre bande rythmo directement dans votre navigateur, 100 % localement sur votre ordinateur, avec les mêmes fonctionnalités et raccourcis que Rythmo.">
+  <link rel="icon" type="image/png" href="../assets/rythmo-logo.png">
+  <link rel="stylesheet" href="demo.css">
+</head>
+<body>
+  <!-- Gate Mobile / Tablette : uniquement ce message sur mobile -->
+  <div id="mobile-gate" class="mobile-gate" role="alert" aria-live="polite">
+    <div class="mobile-gate-card">
+      <img src="../assets/rythmo-logo.png" alt="Rythmo" class="mobile-gate-logo">
+      <h1>Accessible uniquement sur PC</h1>
+      <p>
+        Cette démo en ligne de création de bande rythmo nécessite un ordinateur (PC ou Mac) avec un écran large, une souris ou un trackpad et un clavier.
+      </p>
+      <a class="btn btn-primary" href="../index.html">Retour à l’accueil Rythmo</a>
+    </div>
+  </div>
+
+  <!-- Application Desktop -->
+  <div id="desktop-app" class="desktop-app">
+    <!-- 1. Page d'accueil : Glisser-déposer la vidéo localement -->
+    <section id="dropzone-home" class="dropzone-home">
+      <header class="drop-topbar">
+        <a class="brand" href="../index.html">
+          <img src="../assets/rythmo-logo.png" alt="Rythmo">
+          <span>Rythmo</span>
+          <span class="brand-sub">Online Demo</span>
+        </a>
+        <div class="drop-topbar-right">
+          <span class="local-pill">
+            <span class="local-dot"></span>
+            100 % local · Aucune donnée envoyée
+          </span>
+          <a class="btn btn-ghost btn-sm" href="../download.html">Télécharger le logiciel</a>
+        </div>
+      </header>
+
+      <div class="drop-center">
+        <div id="video-drop-zone" class="drop-card" tabindex="0" role="button" aria-label="Glisser-déposer une vidéo ou cliquer pour parcourir">
+          <div class="drop-icon" aria-hidden="true">
+            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="2.5"></rect>
+              <path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"></path>
+              <polygon points="10.5 9.5 15 12 10.5 14.5 10.5 9.5" fill="currentColor" stroke="none"></polygon>
+            </svg>
+          </div>
+          <h1>Glissez votre vidéo ici</h1>
+          <p class="drop-subtitle">
+            Votre fichier vidéo est chargé <strong>directement en mémoire locale</strong> sur votre ordinateur (aucun envoi vers un serveur distant).
+          </p>
+          <div class="drop-actions">
+            <button id="pick-video-btn" class="btn btn-primary btn-lg" type="button">
+              Choisir une vidéo…
+            </button>
+            <button id="pick-detx-home-btn" class="btn btn-ghost btn-lg" type="button">
+              Importer un .detx
+            </button>
+          </div>
+          <p class="drop-formats">MP4, WebM, MOV, MKV · Traitement instantané hors ligne</p>
+        </div>
+      </div>
+
+      <input id="video-file-input" type="file" accept="video/*,.mp4,.mov,.webm,.mkv,.m4v" hidden>
+      <input id="detx-file-input" type="file" accept=".detx,.DetX,.xml" hidden>
+    </section>
+
+    <!-- 2. Interface Studio de création de bande rythmo (1:1 logiciel) -->
+    <section id="studio-editor" class="studio-editor is-hidden" aria-label="Éditeur de bande rythmo">
+      <!-- Menu Bar (QMenuBar 1:1) -->
+      <nav class="studio-menubar" aria-label="Menu principal">
+        <div class="menubar-item">
+          <button class="menubar-trigger" type="button" data-menu="fichier">Fichier</button>
+          <div class="menubar-dropdown is-hidden" id="menu-fichier">
+            <button type="button" data-action="home"><span>Accueil Rythmo</span></button>
+            <div class="menu-sep"></div>
+            <button type="button" data-action="new-doc"><span>Nouveau document</span><span class="menu-sc">Ctrl+N</span></button>
+            <button type="button" data-action="open-detx"><span>Ouvrir…</span><span class="menu-sc">Ctrl+O</span></button>
+            <button type="button" data-action="save-detx"><span>Enregistrer</span><span class="menu-sc">Ctrl+S</span></button>
+            <div class="menu-sep"></div>
+            <button type="button" data-action="open-video"><span>Ouvrir la vidéo source…</span></button>
+            <button type="button" data-action="export-video"><span>Exporter la vidéo rythmo…</span><span class="menu-sc">Ctrl+E</span></button>
+          </div>
+        </div>
+
+        <div class="menubar-item">
+          <button class="menubar-trigger" type="button" data-menu="edition">Édition</button>
+          <div class="menubar-dropdown is-hidden" id="menu-edition">
+            <button type="button" id="menu-undo" data-action="undo"><span>Annuler</span><span class="menu-sc">Ctrl+Z</span></button>
+            <button type="button" id="menu-redo" data-action="redo"><span>Rétablir</span><span class="menu-sc">Ctrl+Y</span></button>
+            <div class="menu-sep"></div>
+            <button type="button" data-action="font"><span>Police d’écriture…</span></button>
+            <div class="menu-sep"></div>
+            <button type="button" data-action="add-line"><span>Ajouter une réplique</span><span class="menu-sc">Ctrl+Maj+N</span></button>
+            <button type="button" data-action="delete-line"><span>Supprimer la réplique sélectionnée</span><span class="menu-sc">Suppr</span></button>
+            <button type="button" data-action="split-line"><span>Scinder la réplique…</span><span class="menu-sc">Ctrl+K</span></button>
+            <button type="button" data-action="add-shot"><span>Ajouter un changement de plan</span><span class="menu-sc">Ctrl+M</span></button>
+          </div>
+        </div>
+
+        <div class="menubar-item">
+          <button class="menubar-trigger" type="button" data-menu="outils">Outils</button>
+          <div class="menubar-dropdown is-hidden" id="menu-outils">
+            <button type="button" data-action="roles"><span>Distribution et rôles…</span></button>
+            <button type="button" data-action="shift-tc"><span>Décaler tous les timecodes…</span></button>
+            <button type="button" data-action="diag"><span>Diagnostic du document DetX…</span></button>
+          </div>
+        </div>
+
+        <div class="menubar-item">
+          <button class="menubar-trigger" type="button" data-menu="affichage">Affichage</button>
+          <div class="menubar-dropdown is-hidden" id="menu-affichage">
+            <button type="button" data-action="fullscreen"><span>Vidéo + bande rythmo en plein écran</span><span class="menu-sc">F11</span></button>
+            <div class="menu-sep"></div>
+            <button type="button" data-action="zoom-in"><span>Zoomer sur la bande</span><span class="menu-sc">+</span></button>
+            <button type="button" data-action="zoom-out"><span>Dézoomer la bande</span><span class="menu-sc">−</span></button>
+            <button type="button" data-action="zoom-reset"><span>Réinitialiser le zoom (8,0 s)</span></button>
+          </div>
+        </div>
+
+        <div class="menubar-item">
+          <button class="menubar-trigger" type="button" data-menu="aide">Aide</button>
+          <div class="menubar-dropdown is-hidden" id="menu-aide">
+            <button type="button" data-action="shortcuts"><span>Raccourcis clavier et gestes…</span></button>
+          </div>
+        </div>
+      </nav>
+
+      <!-- Top Bar (48px, 1:1 MainWindow::createUi) -->
+      <header class="editor-topbar">
+        <div class="topbar-left">
+          <button id="btn-home" class="btn btn-ghost" type="button" title="Retourner à l’accueil">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#A8A8B2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+            Accueil
+          </button>
+          <span class="v-divider"></span>
+          <span id="doc-title" class="doc-title" title="Nom du projet DetX">Sans titre.detx</span>
+          <button id="fps-badge" class="fps-badge" type="button" title="Cadence timecode (cliquer pour modifier)">25 i/s</button>
+        </div>
+
+        <div class="topbar-right">
+          <button id="btn-roles" class="btn btn-ghost" type="button" title="Gérer les personnages et leurs couleurs">Rôles</button>
+          <button id="btn-fullscreen" class="btn btn-ghost" type="button" title="Vidéo et bande rythmo en plein écran (F11)">Plein écran</button>
+          <button id="btn-export-video" class="btn btn-primary" type="button" title="Exporter la vidéo avec sa bande rythmo (Ctrl+E)">Exporter…</button>
+        </div>
+      </header>
+
+      <!-- Workspace 3 volets redimensionnables -->
+      <div id="workspace-root" class="workspace-root">
+        <div id="upper-panes" class="upper-panes">
+          <!-- Volet gauche : Répliques -->
+          <section id="cue-pane" class="cue-pane" aria-label="Liste des répliques">
+            <div class="pane-header">
+              <div class="pane-header-left">
+                <span class="pane-title">Répliques</span>
+                <span id="lines-count-badge" class="count-badge">0</span>
+              </div>
+              <div class="pane-header-right">
+                <input id="lines-search" class="search-input" type="search" placeholder="Filtrer…" aria-label="Filtrer les répliques">
+                <button id="btn-add-line" class="btn btn-sm" type="button" title="Ajouter une réplique au curseur (Entrée sur la bande)">+ Réplique</button>
+              </div>
+            </div>
+
+            <div id="table-container" class="table-container">
+              <div id="lines-empty-state" class="empty-state">
+                <p class="empty-title">Aucune réplique</p>
+                <p class="empty-subtitle">
+                  Ajoutez vos personnages puis cliquez sur « + Réplique » ou appuyez sur <kbd>Entrée</kbd> sur la bande rythmo.
+                </p>
+                <div class="empty-actions">
+                  <button id="empty-roles-btn" class="btn btn-ghost btn-sm" type="button">Rôles…</button>
+                  <button id="empty-add-line-btn" class="btn btn-primary btn-sm" type="button">Ajouter une réplique</button>
+                </div>
+              </div>
+
+              <table id="lines-table" class="lines-table is-hidden">
+                <thead>
+                  <tr>
+                    <th style="width: 108px;">Entrée</th>
+                    <th style="width: 108px;">Sortie</th>
+                    <th style="width: 140px;">Rôle</th>
+                    <th style="width: 58px;">Piste</th>
+                    <th>Texte</th>
+                  </tr>
+                </thead>
+                <tbody id="lines-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Séparateur vertical -->
+          <div id="h-splitter" class="splitter-h" role="separator" aria-orientation="vertical" title="Redimensionner les volets"></div>
+
+          <!-- Volet droit : Moniteur vidéo + Barre de transport -->
+          <section id="monitor-pane" class="monitor-pane" aria-label="Moniteur vidéo">
+            <div id="video-stage" class="video-stage">
+              <video id="video-player" playsinline preload="auto"></video>
+              <div id="video-drop-overlay" class="video-drop-overlay is-hidden">
+                <span>Déposer pour remplacer la vidéo</span>
+              </div>
+            </div>
+
+            <!-- Barre de transport (46px) -->
+            <div class="transport-bar">
+              <button id="btn-prev-frame" class="btn btn-icon" type="button" title="Image précédente (Alt+←)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2v14H6zm3.5 7L19 5v14z"/></svg>
+              </button>
+              <button id="btn-play" class="btn btn-play" type="button" title="Lecture / Pause (Espace)">
+                <svg id="icon-play" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4l15 8-15 8z"/></svg>
+                <svg id="icon-pause" class="is-hidden" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 4h4v16H6zm8 0h4v16h-4z"/></svg>
+              </button>
+              <button id="btn-next-frame" class="btn btn-icon" type="button" title="Image suivante (Alt+→)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M16 5h2v14h-2zM5 5l9.5 7L5 19z"/></svg>
+              </button>
+
+              <input id="seek-slider" class="seek-slider" type="range" min="0" max="1000" value="0" aria-label="Position vidéo">
+              <span id="timecode-readout" class="timecode-readout">00:00:00:00</span>
+
+              <span class="v-divider"></span>
+
+              <button id="btn-mute" class="btn btn-icon" type="button" title="Couper / rétablir le son">
+                <svg id="icon-vol" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                <svg id="icon-muted" class="is-hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+              </button>
+              <input id="volume-slider" class="volume-slider" type="range" min="0" max="100" value="100" aria-label="Volume">
+              <button id="btn-change-video" class="btn btn-ghost btn-sm" type="button" title="Ouvrir ou remplacer la vidéo source">Vidéo…</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- Séparateur horizontal -->
+        <div id="v-splitter" class="splitter-v" role="separator" aria-orientation="horizontal" title="Redimensionner la bande rythmo"></div>
+
+        <!-- Volet bas : Bande Rythmo -->
+        <section id="timeline-pane" class="timeline-pane" aria-label="Bande rythmo">
+          <div class="timeline-strip">
+            <div class="track-pills" role="group" aria-label="Piste active pour l'insertion">
+              <button class="track-pill is-active" data-track="0" type="button" title="Activer la Piste 1">Piste 1</button>
+              <button class="track-pill" data-track="1" type="button" title="Activer la Piste 2">2</button>
+              <button class="track-pill" data-track="2" type="button" title="Activer la Piste 3">3</button>
+              <button class="track-pill" data-track="3" type="button" title="Activer la Piste 4">4</button>
+            </div>
+
+            <span class="v-divider"></span>
+
+            <button id="btn-split" class="btn btn-ghost btn-sm" type="button" title="Scinder la réplique sélectionnée au curseur (Ctrl+K)">Scinder</button>
+            <button id="btn-shot" class="btn btn-ghost btn-sm" type="button" title="Marquer un changement de plan au curseur (Ctrl+M)">Plan</button>
+            <button id="btn-delete" class="btn btn-danger-ghost btn-sm" type="button" title="Supprimer la réplique sélectionnée (Suppr)">Supprimer</button>
+
+            <span class="v-divider"></span>
+
+            <button id="btn-font" class="btn btn-ghost btn-sm" type="button" title="Choisir la police de la bande rythmo">Police…</button>
+
+            <div class="strip-spacer"></div>
+
+            <div class="zoom-controls">
+              <button id="btn-zoom-out" class="btn btn-icon btn-sm" type="button" title="Dézoomer (−)">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+              </button>
+              <button id="btn-zoom-reset" class="btn btn-ghost btn-sm zoom-reset" type="button" title="Fenêtre temporelle visible · Cliquer pour réinitialiser à 8,0 s">8,0 s</button>
+              <button id="btn-zoom-in" class="btn btn-icon btn-sm" type="button" title="Zoomer (+)">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="timeline-canvas-wrap" class="timeline-canvas-wrap">
+            <canvas id="timeline-canvas" tabindex="0" aria-label="Zone de montage bande rythmo"></canvas>
+          </div>
+        </section>
+      </div>
+
+      <!-- Barre de statut -->
+      <footer class="status-bar">
+        <span id="status-text">Prêt · Appuyez sur Entrée sur la bande pour insérer une réplique, double-cliquez pour éditer</span>
+        <span id="status-meta" class="status-meta">Local · 0 répliques</span>
+      </footer>
+    </section>
+
+    <!-- Overlay Plein écran (F11) -->
+    <div id="fullscreen-overlay" class="fullscreen-overlay is-hidden">
+      <div id="fs-video-slot" class="fs-video-slot"></div>
+      <div id="fs-timeline-slot" class="fs-timeline-slot"></div>
+      <button id="btn-exit-fs" class="btn btn-ghost btn-sm fs-exit-btn" type="button" title="Quitter le plein écran (Échap / F11)">
+        Quitter plein écran (Échap)
+      </button>
+    </div>
+
+    <!-- Menu contextuel timeline -->
+    <div id="context-menu" class="context-menu is-hidden" role="menu"></div>
+
+    <!-- Modales -->
+    <div id="modal-backdrop" class="modal-backdrop is-hidden" role="dialog" aria-modal="true">
+      <div id="modal-dialog" class="modal-dialog">
+        <div class="modal-header">
+          <h2 id="modal-title">Dialogue</h2>
+          <button id="modal-close" class="btn btn-icon btn-sm" type="button" aria-label="Fermer">✕</button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+        <div id="modal-footer" class="modal-footer"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="detx.js"></script>
+  <script src="timeline.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -80,3 +80,10 @@ int main(int argc, char* argv[]) {
     window.show();
     return app.exec();
 }
+
+#if defined(_WIN32) && defined(__MINGW32__) && defined(_UCRT)
+#include <cstdlib>
+extern "C" int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    return main(__argc, __argv);
+}
+#endif

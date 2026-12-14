@@ -1354,6 +1354,14 @@ MainWindow::~MainWindow() {
         player_->stop();
         player_->setSource(QUrl{});
     }
+    if (me_stem_player_) {
+        me_stem_player_->stop();
+        me_stem_player_->setSource(QUrl{});
+    }
+    if (vocals_stem_player_) {
+        vocals_stem_player_->stop();
+        vocals_stem_player_->setSource(QUrl{});
+    }
     if (!decode_proxy_path_.isEmpty() && !decode_proxy_is_persistent_) {
         QFile::remove(decode_proxy_path_);
     }
@@ -1362,6 +1370,25 @@ MainWindow::~MainWindow() {
 void MainWindow::createUi() {
     player_ = new QMediaPlayer(this);
     audio_output_ = new QAudioOutput(this);
+    me_stem_player_ = new QMediaPlayer(this);
+    me_stem_audio_ = new QAudioOutput(this);
+    me_stem_player_->setAudioOutput(me_stem_audio_);
+    me_stem_audio_->setMuted(true);
+
+    vocals_stem_player_ = new QMediaPlayer(this);
+    vocals_stem_audio_ = new QAudioOutput(this);
+    vocals_stem_player_->setAudioOutput(vocals_stem_audio_);
+    vocals_stem_audio_->setMuted(true);
+
+    for (QMediaPlayer* stem_p : {me_stem_player_, vocals_stem_player_}) {
+        connect(stem_p, &QMediaPlayer::mediaStatusChanged, this, [this](QMediaPlayer::MediaStatus st) {
+            if (st == QMediaPlayer::LoadedMedia) {
+                syncStemPlayersPosition(current_position_ms_, true);
+                syncStemPlayersTransport();
+                applyAudioRouting();
+            }
+        });
+    }
     playback_visual_timer_ = new QTimer(this);
     playback_visual_timer_->setInterval(16);
     playback_visual_timer_->setTimerType(Qt::PreciseTimer);
@@ -1539,7 +1566,7 @@ void MainWindow::createUi() {
         QStringLiteral("Piste"), QStringLiteral("Texte")});
     lines_table_->setItemDelegate(new LinesTableDelegate([this] { return document_.get(); }, lines_table_));
     lines_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    lines_table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    lines_table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     lines_table_->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
     lines_table_->setTextElideMode(Qt::ElideRight);
     lines_table_->setAlternatingRowColors(true);
@@ -1676,6 +1703,11 @@ void MainWindow::createUi() {
     volume_slider_->setFixedWidth(64);
     volume_slider_->setToolTip(QStringLiteral("Volume (%1 %)").arg(saved_volume));
 
+    audio_mode_button_ = new QPushButton(QStringLiteral("Avec voix"), transport_bar);
+    audio_mode_button_->setFixedHeight(28);
+    audio_mode_button_->setCursor(Qt::PointingHandCursor);
+    audio_mode_button_->setContextMenuPolicy(Qt::CustomContextMenu);
+
     video_source_button_ = new QPushButton(QStringLiteral("Vidéo…"), transport_bar);
     video_source_button_->setObjectName(QStringLiteral("ghostButton"));
     video_source_button_->setFixedHeight(30);
@@ -1692,6 +1724,7 @@ void MainWindow::createUi() {
     controls_row->addWidget(make_divider(transport_bar), 0, Qt::AlignVCenter);
     controls_row->addWidget(mute_button_, 0, Qt::AlignVCenter);
     controls_row->addWidget(volume_slider_, 0, Qt::AlignVCenter);
+    controls_row->addWidget(audio_mode_button_, 0, Qt::AlignVCenter);
     controls_row->addWidget(video_source_button_, 0, Qt::AlignVCenter);
     monitor_layout->addWidget(transport_bar);
 
@@ -1721,12 +1754,19 @@ void MainWindow::createUi() {
         pill->setObjectName(QStringLiteral("trackPill"));
         pill->setCheckable(true);
         pill->setChecked(t == 0);
-        pill->setToolTip(QStringLiteral("Activer la Piste %1 pour l’insertion").arg(t + 1));
+        pill->setToolTip(QStringLiteral("Activer la Piste %1 pour l’insertion (Alt + Clic : y déplacer la sélection)").arg(t + 1));
         track_buttons_[static_cast<std::size_t>(t)] = pill;
         strip_layout->addWidget(pill);
         connect(pill, &QPushButton::clicked, this, [this, t] {
             selected_timeline_track_ = t;
             updateTrackPills();
+            if (QGuiApplication::keyboardModifiers().testFlag(Qt::AltModifier) && timeline_) {
+                const auto rows = timeline_->allSelectedLines();
+                if (!rows.empty()) {
+                    moveLinesSelection(rows, 0, 0, t);
+                    return;
+                }
+            }
             if (timeline_) timeline_->setSelection(timeline_->selectedLine(), selected_timeline_track_);
             status_label_->setText(QStringLiteral("Piste %1 active")
                 .arg(selected_timeline_track_ + 1));
@@ -1742,6 +1782,11 @@ void MainWindow::createUi() {
     strip_split->setToolTip(QStringLiteral("Scinder la réplique sélectionnée (%1)")
         .arg(QKeySequence(Qt::CTRL | Qt::Key_K).toString(QKeySequence::NativeText)));
 
+    auto* strip_merge = new QPushButton(QStringLiteral("Fusionner"), timeline_strip);
+    strip_merge->setObjectName(QStringLiteral("ghostButton"));
+    strip_merge->setToolTip(QStringLiteral("Fusionner les répliques sélectionnées (%1)")
+        .arg(QKeySequence(Qt::CTRL | Qt::Key_J).toString(QKeySequence::NativeText)));
+
     auto* strip_shot = new QPushButton(QStringLiteral("Plan"), timeline_strip);
     strip_shot->setObjectName(QStringLiteral("ghostButton"));
     strip_shot->setToolTip(QStringLiteral("Marquer un changement de plan au curseur (%1)")
@@ -1754,6 +1799,25 @@ void MainWindow::createUi() {
     auto* strip_font = new QPushButton(QStringLiteral("Police…"), timeline_strip);
     strip_font->setObjectName(QStringLiteral("ghostButton"));
     strip_font->setToolTip(QStringLiteral("Choisir la police de la bande rythmo"));
+
+    auto* strip_srt = new QPushButton(QStringLiteral("Importer SRT…"), timeline_strip);
+    strip_srt->setObjectName(QStringLiteral("ghostButton"));
+    strip_srt->setToolTip(QStringLiteral("Importer un fichier de sous-titres .SRT sur la Piste 1 (%1)")
+        .arg(QKeySequence(Qt::CTRL | Qt::Key_I).toString(QKeySequence::NativeText)));
+
+    auto* strip_autosync = new QPushButton(QStringLiteral("Auto-Sync IA…"), timeline_strip);
+    strip_autosync->setObjectName(QStringLiteral("ghostButton"));
+    strip_autosync->setStyleSheet(QStringLiteral(
+        "QPushButton#ghostButton { color: #93C5FD; font-weight: 600; }"
+        "QPushButton#ghostButton:hover { background: #1F2937; color: #DBEAFE; }"));
+    strip_autosync->setToolTip(QStringLiteral("Transcrire en anglais synchronisé & détecter les changements de plan (%1)")
+        .arg(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A).toString(QKeySequence::NativeText)));
+
+    strip_extract_voice_button_ = new QPushButton(QStringLiteral("Extraire voix…"), timeline_strip);
+    strip_extract_voice_button_->setObjectName(QStringLiteral("ghostButton"));
+    strip_extract_voice_button_->setCursor(Qt::PointingHandCursor);
+    strip_extract_voice_button_->setContextMenuPolicy(Qt::CustomContextMenu);
+    applyAudioRouting();
 
     auto* zoom_out_btn = new QPushButton(timeline_strip);
     zoom_out_btn->setObjectName(QStringLiteral("transportIconButton"));
@@ -1776,12 +1840,19 @@ void MainWindow::createUi() {
     zoom_in_btn->setToolTip(QStringLiteral("Zoomer (+)"));
 
     strip_layout->addWidget(strip_split);
+    strip_layout->addWidget(strip_merge);
     strip_layout->addWidget(strip_shot);
     strip_layout->addWidget(delete_line_button);
     strip_layout->addSpacing(2);
     strip_layout->addWidget(make_divider(timeline_strip));
     strip_layout->addSpacing(2);
     strip_layout->addWidget(strip_font);
+    strip_layout->addSpacing(2);
+    strip_layout->addWidget(make_divider(timeline_strip));
+    strip_layout->addSpacing(2);
+    strip_layout->addWidget(strip_srt);
+    strip_layout->addWidget(strip_autosync);
+    strip_layout->addWidget(strip_extract_voice_button_);
     strip_layout->addStretch(1);
     strip_layout->addWidget(zoom_out_btn);
     strip_layout->addWidget(zoom_reset_button_);
@@ -2379,8 +2450,67 @@ try {
         }
     });
     timeline_->setDeleteHandler([this](int row) {
-        if (row >= 0 && row < lines_table_->rowCount()) lines_table_->selectRow(row);
+        if (row >= 0 && row < lines_table_->rowCount() &&
+            timeline_->extraSelectedLines().empty()) {
+            lines_table_->selectRow(row);
+        }
         removeSelectedLine();
+    });
+    timeline_->setDeleteSegmentHandler([this](int row, std::size_t first_seg, std::size_t seg_count) {
+        removeLineSegment(row, first_seg, seg_count);
+    });
+    timeline_->setCopyHandler([this](bool force_whole_line) { copySelection(force_whole_line); });
+    timeline_->setCutHandler([this](bool force_whole_line) { cutSelection(force_whole_line); });
+    timeline_->setPasteAtHandler([this](int track, qint64 pos_ms) { pasteClipboardAt(track, pos_ms); });
+    timeline_->setDuplicateHandler([this](bool force_whole_line) { duplicateSelection(force_whole_line); });
+    timeline_->setCanPasteHandler([this] { return canPasteCues(); });
+    timeline_->setMoveLinesHandler([this](const std::vector<int>& rows, qint64 delta_ms, int track_delta, int explicit_track) {
+        return moveLinesSelection(rows, delta_ms, track_delta, explicit_track);
+    });
+    timeline_->setMergeHandler([this] { mergeSelectedLines(); });
+    timeline_->setAssignRoleHandler([this](const std::string& role_id) { assignRoleToSelection(role_id); });
+    timeline_->setTrimToPlayheadHandler([this](bool is_entry) { trimSelectedCueToPlayhead(is_entry); });
+    timeline_->setMarkerMoveHandler([this](int marker_index, qint64 position_ms) -> int {
+        if (!document_ || marker_index < 0 || marker_index >= static_cast<int>(document_->markers().size())) {
+            return -1;
+        }
+        const int fps = document_->fps();
+        const auto base = video_start_.to_frames(fps);
+        const auto elapsed = static_cast<std::int64_t>(std::llround(
+            static_cast<long double>(std::max<qint64>(0, position_ms)) * fps / 1000.0L));
+        const auto adjusted = Timecode::from_frames(std::max<std::int64_t>(0, base + elapsed), fps);
+        const auto& current = document_->markers()[static_cast<std::size_t>(marker_index)];
+        if (current.timecode == adjusted) return marker_index;
+        try {
+            const std::size_t next_idx = document_->set_marker_timecode(static_cast<std::size_t>(marker_index), adjusted);
+            setDirty(true);
+            timeline_->updateMarkersCache();
+            status_label_->setText(QStringLiteral("Changement de plan déplacé à %1.")
+                .arg(qstr(adjusted.format())));
+            return static_cast<int>(next_idx);
+        } catch (const std::exception& error) {
+            status_label_->setText(QStringLiteral("Déplacement impossible : ") + QString::fromUtf8(error.what()));
+            return marker_index;
+        }
+    });
+    timeline_->setMarkerDeleteHandler([this](int marker_index) {
+        if (!document_ || marker_index < 0 || marker_index >= static_cast<int>(document_->markers().size())) return;
+        const QString tc_text = qstr(document_->markers()[static_cast<std::size_t>(marker_index)].timecode.format());
+        if (document_->remove_marker(static_cast<std::size_t>(marker_index))) {
+            setDirty(true);
+            timeline_->updateMarkersCache();
+            status_label_->setText(QStringLiteral("Changement de plan supprimé (%1).").arg(tc_text));
+        }
+    });
+    timeline_->setClearAllShotsHandler([this] {
+        if (!document_) return;
+        const std::size_t removed = document_->clear_shot_markers();
+        if (removed > 0) {
+            setDirty(true);
+            timeline_->updateMarkersCache();
+            status_label_->setText(QStringLiteral("%1 changement(s) de plan supprimé(s).")
+                .arg(static_cast<qulonglong>(removed)));
+        }
     });
     timeline_->setResizeHandler([this](int row, int sign_index, qint64 position_ms) {
         if (!document_ || row < 0 || row >= static_cast<int>(document_->lines().size())) return;
@@ -2458,9 +2588,20 @@ try {
     connect(roles_button_, &QPushButton::clicked, this, [this] { manageRoles(); });
     connect(empty_roles_btn, &QPushButton::clicked, this, [this] { manageRoles(); });
     connect(strip_split, &QPushButton::clicked, this, [this] { splitSelectedLine(); });
+    connect(strip_merge, &QPushButton::clicked, this, [this] { mergeSelectedLines(); });
     connect(strip_shot, &QPushButton::clicked, this, [this] { addShotMarker(); });
     connect(delete_line_button, &QPushButton::clicked, this, [this] { removeSelectedLine(); });
     connect(strip_font, &QPushButton::clicked, this, [this] { chooseTimelineFont(); });
+    connect(strip_srt, &QPushButton::clicked, this, [this] { importSrtSubtitles(); });
+    connect(strip_autosync, &QPushButton::clicked, this, [this] { openAutoSyncStudio(); });
+    connect(strip_extract_voice_button_, &QPushButton::clicked, this, [this] { toggleAudioMonitorMode(); });
+    connect(strip_extract_voice_button_, &QWidget::customContextMenuRequested, this, [this](const QPoint& p) {
+        showAudioStemMenu(strip_extract_voice_button_->mapToGlobal(p));
+    });
+    connect(audio_mode_button_, &QPushButton::clicked, this, [this] { toggleAudioMonitorMode(); });
+    connect(audio_mode_button_, &QWidget::customContextMenuRequested, this, [this](const QPoint& p) {
+        showAudioStemMenu(audio_mode_button_->mapToGlobal(p));
+    });
 
     connect(zoom_in_btn, &QPushButton::clicked, this, [this] { if (timeline_) timeline_->zoomIn(); });
     connect(zoom_out_btn, &QPushButton::clicked, this, [this] { if (timeline_) timeline_->zoomOut(); });
@@ -2471,18 +2612,18 @@ try {
     connect(video_source_button_, &QPushButton::clicked, this, [this] { openVideo(); });
     connect(empty_pick_video_btn, &QPushButton::clicked, this, [this] { openVideo(); });
     connect(mute_button_, &QPushButton::clicked, this, [this] {
-        const bool next_muted = !audio_output_->isMuted();
-        audio_output_->setMuted(next_muted);
+        user_audio_muted_ = !user_audio_muted_;
+        applyAudioRouting();
         mute_button_->setIcon(makeStudioIcon(
-            next_muted ? StudioIcon::Mute : StudioIcon::Volume,
-            next_muted ? QColor(QStringLiteral("#E5484D")) : QColor(QStringLiteral("#A1A1AA")), 14));
+            user_audio_muted_ ? StudioIcon::Mute : StudioIcon::Volume,
+            user_audio_muted_ ? QColor(QStringLiteral("#E5484D")) : QColor(QStringLiteral("#A1A1AA")), 14));
     });
     connect(volume_slider_, &QSlider::valueChanged, this, [this](int value) {
-        audio_output_->setVolume(std::clamp(value, 0, 100) / 100.0f);
-        if (value > 0 && audio_output_->isMuted()) {
-            audio_output_->setMuted(false);
+        if (value > 0 && user_audio_muted_) {
+            user_audio_muted_ = false;
             mute_button_->setIcon(makeStudioIcon(StudioIcon::Volume, QColor(QStringLiteral("#A1A1AA")), 14));
         }
+        applyAudioRouting();
         volume_slider_->setToolTip(QStringLiteral("Volume (%1 %)").arg(value));
     });
     connect(volume_slider_, &QSlider::sliderReleased, this, [this] {
@@ -2565,6 +2706,20 @@ try {
         }
         playback_anchor_position_ms_ = position;
         playback_clock_.start();
+        if (audio_monitor_mode_ != AudioMonitorMode::Original) {
+            QMediaPlayer* active_stem = (audio_monitor_mode_ == AudioMonitorMode::Instrumental)
+                ? me_stem_player_ : vocals_stem_player_;
+            if (active_stem && !active_stem->source().isEmpty() &&
+                active_stem->mediaStatus() != QMediaPlayer::NoMedia &&
+                active_stem->mediaStatus() != QMediaPlayer::LoadingMedia) {
+                if (std::abs(active_stem->position() - position) > 45) {
+                    active_stem->setPosition(position);
+                }
+                if (active_stem->playbackState() != QMediaPlayer::PlayingState) {
+                    active_stem->play();
+                }
+            }
+        }
         if (position >= current_position_ms_ || playback_seek_pending_) {
             updatePosition(position);
         }
@@ -2577,6 +2732,7 @@ try {
         const bool playing = state == QMediaPlayer::PlayingState;
         play_button_->setIcon(makeStudioIcon(
             playing ? StudioIcon::Pause : StudioIcon::Play, QColor(QStringLiteral("#111113")), 15));
+        syncStemPlayersTransport();
         if (playing) {
             if (decode_fallback_running_ || decode_encoder_probe_process_) {
                 fallback_resume_playing_ = true;
@@ -2657,21 +2813,114 @@ try {
             seekFromTableRow(row);
         }
     });
+    connect(lines_table_, &QTableWidget::itemSelectionChanged, this, [this] {
+        if (!document_ || !lines_table_ || !timeline_ || !lines_table_->selectionModel()) return;
+        const auto rows = lines_table_->selectionModel()->selectedRows();
+        if (rows.size() > 1) {
+            std::vector<int> extras;
+            extras.reserve(static_cast<std::size_t>(rows.size()));
+            const int primary = lines_table_->currentRow();
+            for (const QModelIndex& idx : rows) {
+                if (idx.row() != primary) extras.push_back(idx.row());
+            }
+            timeline_->setExtraSelectedLines(std::move(extras));
+        } else {
+            timeline_->setExtraSelectedLines({});
+        }
+    });
     connect(lines_table_, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex index = lines_table_->indexAt(pos);
         if (!index.isValid() || !document_) return;
         const int row = index.row();
         if (row < 0 || row >= static_cast<int>(document_->lines().size())) return;
-        lines_table_->selectRow(row);
+        if (!lines_table_->selectionModel() || !lines_table_->selectionModel()->isRowSelected(row, QModelIndex{})) {
+            lines_table_->selectRow(row);
+        }
+        const int sel_count = lines_table_->selectionModel()
+            ? static_cast<int>(lines_table_->selectionModel()->selectedRows().size())
+            : 1;
         QMenu menu(this);
-        auto* jump = menu.addAction(QStringLiteral("Aller au timecode de la réplique"));
-        auto* edit = menu.addAction(QStringLiteral("Modifier le texte…"));
-        auto* split = menu.addAction(QStringLiteral("Scinder la réplique…"));
+        if (sel_count <= 1) {
+            auto* jump = menu.addAction(QStringLiteral("Aller au timecode de la réplique"));
+            auto* edit = menu.addAction(QStringLiteral("Modifier le texte…"));
+            connect(jump, &QAction::triggered, this, [this, row] { seekFromTableRow(row); });
+            connect(edit, &QAction::triggered, this, [this, row] { editTimelineLine(row, -1); });
+            menu.addSeparator();
+        }
+        auto* copy_act = menu.addAction(sel_count > 1
+            ? QStringLiteral("Copier les %1 répliques (%2)").arg(sel_count).arg(QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText))
+            : QStringLiteral("Copier la réplique (%1)").arg(QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText)));
+        auto* cut_act = menu.addAction(QStringLiteral("Couper (%1)").arg(QKeySequence(QKeySequence::Cut).toString(QKeySequence::NativeText)));
+        auto* dup_act = menu.addAction(QStringLiteral("Dupliquer (%1)").arg(QKeySequence(Qt::CTRL | Qt::Key_D).toString(QKeySequence::NativeText)));
+        connect(copy_act, &QAction::triggered, this, [this] { copySelection(true); });
+        connect(cut_act, &QAction::triggered, this, [this] { cutSelection(true); });
+        connect(dup_act, &QAction::triggered, this, [this] { duplicateSelection(true); });
+        if (canPasteCues()) {
+            auto* paste_act = menu.addAction(QStringLiteral("Coller au curseur (%1)").arg(QKeySequence(QKeySequence::Paste).toString(QKeySequence::NativeText)));
+            connect(paste_act, &QAction::triggered, this, [this] { pasteClipboard(); });
+        }
         menu.addSeparator();
-        auto* del = menu.addAction(QStringLiteral("Supprimer la réplique"));
-        connect(jump, &QAction::triggered, this, [this, row] { seekFromTableRow(row); });
-        connect(edit, &QAction::triggered, this, [this, row] { editTimelineLine(row, -1); });
-        connect(split, &QAction::triggered, this, [this] { splitSelectedLine(); });
+        {
+            auto* track_menu = menu.addMenu(sel_count > 1
+                ? QStringLiteral("Déplacer les %1 répliques vers la piste").arg(sel_count)
+                : QStringLiteral("Déplacer vers la piste"));
+            std::vector<int> selected_rows;
+            if (lines_table_->selectionModel()) {
+                for (const QModelIndex& idx : lines_table_->selectionModel()->selectedRows()) {
+                    selected_rows.push_back(idx.row());
+                }
+            }
+            if (selected_rows.empty()) selected_rows.push_back(row);
+            for (int t = 0; t < 4; ++t) {
+                auto* act = track_menu->addAction(QStringLiteral("Piste %1  (Alt+%1)").arg(t + 1));
+                connect(act, &QAction::triggered, this, [this, selected_rows, t] {
+                    moveLinesSelection(selected_rows, 0, 0, t);
+                });
+            }
+        }
+        if (!document_->roles().empty()) {
+            auto* role_menu = menu.addMenu(sel_count > 1
+                ? QStringLiteral("Changer le personnage (%1 répliques)").arg(sel_count)
+                : QStringLiteral("Changer le personnage"));
+            for (const auto& r : document_->roles()) {
+                QPixmap swatch(12, 12);
+                swatch.fill(Qt::transparent);
+                {
+                    QPainter sp(&swatch);
+                    sp.setRenderHint(QPainter::Antialiasing, true);
+                    QColor c(qstr(r.color));
+                    if (!c.isValid()) c = QColor(QStringLiteral("#93C5FD"));
+                    sp.setBrush(c);
+                    sp.setPen(Qt::NoPen);
+                    sp.drawEllipse(1, 1, 10, 10);
+                }
+                auto* r_act = role_menu->addAction(QIcon(swatch), qstr(r.name));
+                const std::string rid = r.id;
+                connect(r_act, &QAction::triggered, this, [this, rid] {
+                    assignRoleToSelection(rid);
+                });
+            }
+        }
+        menu.addSeparator();
+        if (sel_count <= 1) {
+            auto* split = menu.addAction(QStringLiteral("Scinder la réplique… (%1)")
+                .arg(QKeySequence(Qt::CTRL | Qt::Key_K).toString(QKeySequence::NativeText)));
+            connect(split, &QAction::triggered, this, [this] { splitSelectedLine(); });
+            if (document_->lines()[static_cast<std::size_t>(row)].text_segments.size() >= 2) {
+                auto* merge_seg = menu.addAction(QStringLiteral("Fusionner les segments (%1)")
+                    .arg(QKeySequence(Qt::CTRL | Qt::Key_J).toString(QKeySequence::NativeText)));
+                connect(merge_seg, &QAction::triggered, this, [this] { mergeSelectedLines(); });
+            }
+        } else {
+            auto* merge_act = menu.addAction(QStringLiteral("Fusionner les %1 répliques (%2)")
+                .arg(sel_count)
+                .arg(QKeySequence(Qt::CTRL | Qt::Key_J).toString(QKeySequence::NativeText)));
+            connect(merge_act, &QAction::triggered, this, [this] { mergeSelectedLines(); });
+        }
+        menu.addSeparator();
+        auto* del = menu.addAction(sel_count > 1
+            ? QStringLiteral("Supprimer les %1 répliques").arg(sel_count)
+            : QStringLiteral("Supprimer la réplique"));
         connect(del, &QAction::triggered, this, [this] { removeSelectedLine(); });
         menu.exec(lines_table_->viewport()->mapToGlobal(pos));
     });
@@ -2690,6 +2939,7 @@ void MainWindow::createNewDocument(bool prompt_video) {
     received_video_frames_ = 0;
     player_->stop();
     player_->setSource(QUrl{});
+    clearSeparatedStems();
     document_ = std::make_unique<DetxDocument>(DetxDocument::create());
     resetUndoHistory(false);
     document_path_.clear();
@@ -2865,6 +3115,9 @@ void MainWindow::showHome() {
         home_open_btn_ = new QPushButton(QStringLiteral("Ouvrir un projet…"), home_left_col_);
         home_open_btn_->setCursor(Qt::PointingHandCursor);
 
+        home_autosync_btn_ = new QPushButton(QStringLiteral("Auto-Sync IA & Plans…"), home_left_col_);
+        home_autosync_btn_->setCursor(Qt::PointingHandCursor);
+
         home_voice_btn_ = new QPushButton(QStringLiteral("Séparation de voix…"), home_left_col_);
         home_voice_btn_->setCursor(Qt::PointingHandCursor);
 
@@ -2874,6 +3127,7 @@ void MainWindow::showHome() {
 
         left_layout->addWidget(home_new_btn_);
         left_layout->addWidget(home_open_btn_);
+        left_layout->addWidget(home_autosync_btn_);
         left_layout->addWidget(home_voice_btn_);
         left_layout->addSpacing(6);
         left_layout->addWidget(home_resume_button_);
@@ -2881,6 +3135,7 @@ void MainWindow::showHome() {
 
         connect(home_new_btn_, &QPushButton::clicked, this, [this] { createNewDocument(true); });
         connect(home_open_btn_, &QPushButton::clicked, this, [this] { openDocument(); });
+        connect(home_autosync_btn_, &QPushButton::clicked, this, [this] { openAutoSyncStudio(); });
         connect(home_voice_btn_, &QPushButton::clicked, this, [this] { openVoiceSeparation(); });
         connect(home_resume_button_, &QPushButton::clicked, this, [this] { showEditor(); });
 
@@ -3066,7 +3321,7 @@ void MainWindow::rescaleHomePage() {
             home_new_btn_->setMinimumHeight(btn_h);
             home_new_btn_->setStyleSheet(primary_qss);
         }
-        for (QPushButton* btn : {home_open_btn_, home_voice_btn_}) {
+        for (QPushButton* btn : {home_open_btn_, home_autosync_btn_, home_voice_btn_}) {
             if (!btn) continue;
             btn->setMinimumHeight(btn_h);
             btn->setStyleSheet(secondary_qss);
@@ -3415,11 +3670,18 @@ void MainWindow::openStudioModule(const QString& module) {
     page->deleteLater();
 }
 
-void MainWindow::openVoiceSeparation() {
-    const bool return_to_editor = page_stack_ && page_stack_->currentWidget() == editor_widget_ && document_ != nullptr;
+void MainWindow::openVoiceSeparation(bool for_editor_video) {
+    const bool return_to_editor = for_editor_video ||
+        (page_stack_ && page_stack_->currentWidget() == editor_widget_ && document_ != nullptr);
+    if (for_editor_video && video_path_.isEmpty()) {
+        openVideo();
+        if (video_path_.isEmpty()) return;
+    }
 
     QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("Séparation de voix IA | Rythmo"));
+    dialog.setWindowTitle(for_editor_video
+        ? QStringLiteral("Extraire les voix de la bande rythmo | Rythmo")
+        : QStringLiteral("Séparation de voix IA | Rythmo"));
     dialog.setMinimumSize(780, 580);
     dialog.resize(880, 640);
     dialog.setStyleSheet(studioStyleSheet());
@@ -3656,14 +3918,19 @@ void MainWindow::openVoiceSeparation() {
     separation_layout->setSpacing(10);
 
     auto* sep_header = new QHBoxLayout;
-    auto* separation_title = new QLabel(QStringLiteral("Séparation de voix"), separation);
+    auto* separation_title = new QLabel(
+        for_editor_video ? QStringLiteral("Extraire les voix · Bande rythmo")
+                         : QStringLiteral("Séparation de voix"),
+        separation);
     separation_title->setStyleSheet(QStringLiteral("font-size: 16pt; font-weight: 700; color: #F4F4F6;"));
     auto* change_profile = new QPushButton(QStringLiteral("Modèle…"), separation);
     sep_header->addWidget(separation_title, 1);
     sep_header->addWidget(change_profile, 0, Qt::AlignVCenter);
 
     auto* separation_description = new QLabel(
-        QStringLiteral("Génère une piste Voix et une piste Musique & Effets (M&E) pour chaque fichier vidéo ou audio."),
+        for_editor_video
+            ? QStringLiteral("Extrait localement la piste Voix et la piste Sans voix (M&E) de votre vidéo active pour switcher l’écoute instantanément dans la bande rythmo (bouton Audio ou touche V).")
+            : QStringLiteral("Génère une piste Voix et une piste Musique & Effets (M&E) pour chaque fichier vidéo ou audio."),
         separation);
     separation_description->setWordWrap(true);
     separation_description->setStyleSheet(QStringLiteral("color: #8A8A93; font-size: 9.5pt;"));
@@ -3692,6 +3959,16 @@ void MainWindow::openVoiceSeparation() {
     remove_sources->setObjectName(QStringLiteral("ghostButton"));
     source_row->addWidget(choose_source);
     source_row->addWidget(remove_sources);
+    if (for_editor_video) {
+        auto* link_existing_btn = new QPushButton(QStringLiteral("Lier un fichier Sans voix déjà prêt…"), separation);
+        link_existing_btn->setObjectName(QStringLiteral("ghostButton"));
+        source_row->addWidget(link_existing_btn);
+        connect(link_existing_btn, &QPushButton::clicked, &dialog, [this, &dialog] {
+            if (promptLinkExternalInstrumental()) {
+                dialog.accept();
+            }
+        });
+    }
     source_row->addStretch(1);
 
     auto* export_box = new QFrame(separation);
@@ -3738,7 +4015,10 @@ void MainWindow::openVoiceSeparation() {
     auto* work_actions = new QHBoxLayout;
     work_actions->setSpacing(10);
     auto* close = new QPushButton(QStringLiteral("Fermer"), separation);
-    auto* separate_button = new QPushButton(QStringLiteral("Séparer Voix + M&E"), separation);
+    auto* separate_button = new QPushButton(
+        for_editor_video ? QStringLiteral("Extraire et activer Sans voix")
+                         : QStringLiteral("Séparer Voix + M&E"),
+        separation);
     separate_button->setObjectName(QStringLiteral("primaryButton"));
     separate_button->setMinimumHeight(34);
     work_actions->addWidget(close);
@@ -4357,12 +4637,53 @@ void MainWindow::openVoiceSeparation() {
                 fail_job(QStringLiteral("Aucun fichier audio de sortie n’a été créé."));
                 return;
             }
+            // Persist lossless 44.1 kHz PCM stems into stems_cache whenever the active editor video was processed!
+            bool attached_to_editor = false;
+            if (!video_path_.isEmpty()) {
+                const QString active_canon = QFileInfo(video_path_).canonicalFilePath().isEmpty()
+                    ? QFileInfo(video_path_).absoluteFilePath()
+                    : QFileInfo(video_path_).canonicalFilePath();
+                for (int s_idx = 0; s_idx < job_sources.size(); ++s_idx) {
+                    const QFileInfo s_info(job_sources.at(s_idx));
+                    const QString s_canon = s_info.canonicalFilePath().isEmpty()
+                        ? s_info.absoluteFilePath()
+                        : s_info.canonicalFilePath();
+                    if (QDir::cleanPath(s_canon).compare(QDir::cleanPath(active_canon), Qt::CaseInsensitive) == 0 &&
+                        (2 * s_idx + 1) < job_wav_outputs.size()) {
+                        const QString raw_voice_wav = job_wav_outputs.at(2 * s_idx);
+                        const QString raw_me_wav = job_wav_outputs.at(2 * s_idx + 1);
+                        const QString cache_dir = stemsCacheDirForVideo(video_path_);
+                        QString use_voice = raw_voice_wav;
+                        QString use_me = raw_me_wav;
+                        if (!cache_dir.isEmpty() && QDir().mkpath(cache_dir)) {
+                            const QString cached_voice = QDir(cache_dir).filePath(QStringLiteral("vocals.wav"));
+                            const QString cached_me = QDir(cache_dir).filePath(QStringLiteral("me.wav"));
+                            QFile::remove(cached_voice);
+                            QFile::remove(cached_me);
+                            if (QFile::copy(raw_voice_wav, cached_voice)) use_voice = cached_voice;
+                            if (QFile::copy(raw_me_wav, cached_me)) use_me = cached_me;
+                        }
+                        attachSeparatedStems(use_me, use_voice, false);
+                        setAudioMonitorMode(AudioMonitorMode::Instrumental, false);
+                        attached_to_editor = true;
+                        break;
+                    }
+                }
+            }
             finish_job_ui();
             runtime_info->setStyleSheet(QStringLiteral(
                 "background: #1B231E; border: 1px solid #2A3F32; "
                 "border-radius: 6px; padding: 9px 12px; color: #D4D4D8; font-weight: 500;"));
             runtime_info->setText(QStringLiteral("Séparation terminée : %1 fichier(s) enregistré(s) dans %2")
                 .arg(job_final_outputs.size()).arg(job_output_dir));
+            if (for_editor_video && attached_to_editor) {
+                if (status_label_) {
+                    status_label_->setText(
+                        QStringLiteral("Voix extraites · Écoute basculée sur « Sans voix » (cliquez sur Audio ou appuyez sur V pour alterner)."));
+                }
+                dialog.accept();
+                return;
+            }
             QDesktopServices::openUrl(QUrl::fromLocalFile(job_output_dir));
             return;
         }
@@ -4736,12 +5057,24 @@ void MainWindow::openVoiceSeparation() {
             QStringLiteral("Vérification du moteur RoFormer installé…"));
     });
 
+    if (!video_path_.isEmpty() && (for_editor_video || return_to_editor)) {
+        add_sources({video_path_});
+        const QString sibling_stems_dir = QDir(QFileInfo(video_path_).absolutePath()).filePath(QStringLiteral("Stems_Rythmo"));
+        if (for_editor_video) {
+            output_dir->setText(sibling_stems_dir);
+        }
+    }
     if (model_is_installed(profile->currentData().toString()))
         stack->setCurrentWidget(separation);
-    hide();
+    if (!return_to_editor) {
+        hide();
+    }
     dialog.exec();
-    if (return_to_editor && document_) showEditor();
-    else showHome();
+    if (return_to_editor && document_) {
+        showEditor();
+    } else if (!return_to_editor) {
+        showHome();
+    }
     show();
     raise();
     activateWindow();
@@ -4773,6 +5106,10 @@ void MainWindow::createMenus() {
     auto* open_video_action = file_menu->addAction(QStringLiteral("Ouvrir la vidéo source…"));
     connect(open_video_action, &QAction::triggered, this, [this] { openVideo(); });
 
+    auto* import_srt_action = file_menu->addAction(QStringLiteral("Importer un SRT sur la Piste 1…"));
+    import_srt_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_I));
+    connect(import_srt_action, &QAction::triggered, this, [this] { importSrtSubtitles(); });
+
     auto* export_action = file_menu->addAction(QStringLiteral("Exporter la vidéo rythmo…"));
     export_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
     connect(export_action, &QAction::triggered, this, [this] { exportVideoWithRhythm(); });
@@ -4791,6 +5128,33 @@ void MainWindow::createMenus() {
     connect(redo_action, &QAction::triggered, this, [this] { redoLastChange(); });
     edit_menu->addSeparator();
 
+    auto* cut_action = edit_menu->addAction(QStringLiteral("Couper la sélection (%1)")
+        .arg(QKeySequence(QKeySequence::Cut).toString(QKeySequence::NativeText)));
+    connect(cut_action, &QAction::triggered, this, [this] { cutSelection(false); });
+
+    auto* copy_action = edit_menu->addAction(QStringLiteral("Copier la sélection (%1)")
+        .arg(QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText)));
+    connect(copy_action, &QAction::triggered, this, [this] { copySelection(false); });
+
+    auto* paste_action = edit_menu->addAction(QStringLiteral("Coller au curseur (%1)")
+        .arg(QKeySequence(QKeySequence::Paste).toString(QKeySequence::NativeText)));
+    connect(paste_action, &QAction::triggered, this, [this] { pasteClipboard(); });
+
+    auto* dup_action = edit_menu->addAction(QStringLiteral("Dupliquer (%1)")
+        .arg(QKeySequence(Qt::CTRL | Qt::Key_D).toString(QKeySequence::NativeText)));
+    connect(dup_action, &QAction::triggered, this, [this] { duplicateSelection(false); });
+
+    auto* sel_all_action = edit_menu->addAction(QStringLiteral("Tout sélectionner (%1)")
+        .arg(QKeySequence(QKeySequence::SelectAll).toString(QKeySequence::NativeText)));
+    connect(sel_all_action, &QAction::triggered, this, [this] {
+        if (timeline_) timeline_->selectAllCues();
+        if (lines_table_) {
+            const QSignalBlocker blocker(lines_table_);
+            lines_table_->selectAll();
+        }
+    });
+    edit_menu->addSeparator();
+
     auto* font_action = edit_menu->addAction(QStringLiteral("Police d’écriture…"));
     connect(font_action, &QAction::triggered, this, [this] { chooseTimelineFont(); });
     edit_menu->addSeparator();
@@ -4807,6 +5171,10 @@ void MainWindow::createMenus() {
     split_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_K));
     connect(split_action, &QAction::triggered, this, [this] { splitSelectedLine(); });
 
+    auto* merge_action = edit_menu->addAction(QStringLiteral("Fusionner les répliques (%1)")
+        .arg(QKeySequence(Qt::CTRL | Qt::Key_J).toString(QKeySequence::NativeText)));
+    connect(merge_action, &QAction::triggered, this, [this] { mergeSelectedLines(); });
+
     auto* shot_action = edit_menu->addAction(QStringLiteral("Ajouter un changement de plan"));
     shot_action->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_M));
     shot_action->setShortcutContext(Qt::ApplicationShortcut);
@@ -4820,8 +5188,21 @@ void MainWindow::createMenus() {
     auto* validate_action = tools_menu->addAction(QStringLiteral("Diagnostic du document DetX…"));
     connect(validate_action, &QAction::triggered, this, [this] { showDocumentDiagnostics(); });
     tools_menu->addSeparator();
-    auto* separation_action = tools_menu->addAction(QStringLiteral("Séparation de voix IA…"));
-    connect(separation_action, &QAction::triggered, this, [this] { openVoiceSeparation(); });
+    auto* autosync_action = tools_menu->addAction(QStringLiteral("Auto-Sync IA (Transcription, Anglais & Plans)…"));
+    autosync_action->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A));
+    connect(autosync_action, &QAction::triggered, this, [this] { openAutoSyncStudio(); });
+
+    auto* detect_shots_action = tools_menu->addAction(QStringLiteral("Détecter automatiquement les changements de plan…"));
+    connect(detect_shots_action, &QAction::triggered, this, [this] { detectShotChangesDialog(); });
+
+    auto* separation_action = tools_menu->addAction(QStringLiteral("Extraire les voix de la vidéo (Avec / Sans voix)…"));
+    connect(separation_action, &QAction::triggered, this, [this] { openVoiceSeparation(true); });
+
+    auto* toggle_voice_action = tools_menu->addAction(QStringLiteral("Basculer l’écoute Avec voix / Sans voix (V)"));
+    connect(toggle_voice_action, &QAction::triggered, this, [this] { toggleAudioMonitorMode(); });
+
+    auto* batch_separation_action = tools_menu->addAction(QStringLiteral("Séparation de voix par lot…"));
+    connect(batch_separation_action, &QAction::triggered, this, [this] { openVoiceSeparation(false); });
 
     auto* view_menu = menuBar()->addMenu(QStringLiteral("Affichage"));
     auto* fullscreen_action = view_menu->addAction(QStringLiteral("Vidéo + bande rythmo en plein écran"));
@@ -4968,6 +5349,7 @@ void MainWindow::loadDocument(const QString& path) {
         received_video_frames_ = 0;
         player_->stop();
         player_->setSource(QUrl{});
+        clearSeparatedStems();
         document_ = std::make_unique<DetxDocument>(std::move(loaded));
         resetUndoHistory(true);
         document_path_ = QFileInfo(path).absoluteFilePath();
@@ -5092,6 +5474,7 @@ void MainWindow::loadVideo(const QString& path, bool persist_reference) {
     decode_proxy_candidates_.clear();
     player_->stop();
     player_->setSource(QUrl{});
+    clearSeparatedStems();
     if (player_->videoOutput() != video_widget_) player_->setVideoOutput(video_widget_);
     if (!decode_proxy_path_.isEmpty() && !decode_proxy_is_persistent_) {
         QFile::remove(decode_proxy_path_);
@@ -5110,6 +5493,7 @@ void MainWindow::loadVideo(const QString& path, bool persist_reference) {
     }
     media_fps_ = 0.0;
     ffmpeg_path_ = findBundledOrSystemTool(QStringLiteral("ffmpeg"));
+    discoverStemsForVideo(video_path_);
     updateEditorHeader();
     refreshTimeline();
 
@@ -5853,14 +6237,33 @@ void MainWindow::showShortcutsDialog() {
     layout->addWidget(title);
 
     const std::vector<std::pair<QString, QString>> shortcuts{
-        {QStringLiteral("Lecture / Pause"), QStringLiteral("Espace")},
+        {QStringLiteral("Lecture / Pause (vitesse 1×)"), QStringLiteral("Espace")},
+        {QStringLiteral("Basculer l’audio Avec voix / Sans voix (M&E)"), QStringLiteral("V  (ou clic sur le bouton Audio)")},
+        {QStringLiteral("Navette studio (Reculer −2 s / Pause / Vitesse 1× · 1,5× · 2×)"), QStringLiteral("J / K / L")},
+        {QStringLiteral("Pré-roll studio (−2,0 s avant la réplique puis lecture)"), QStringLiteral("R")},
         {QStringLiteral("Plein écran / Quitter le plein écran"), QStringLiteral("F11 / Échap")},
-        {QStringLiteral("Insérer une réplique à la barre rouge"), QStringLiteral("Entrée (sur la bande)")},
-        {QStringLiteral("Éditer le texte directement dans la bande"), QStringLiteral("Double-clic, clic sur sélection ou F2")},
+        {QStringLiteral("Sélectionner un groupe de répliques (lasso)"), QStringLiteral("Glisser la souris dans le vide de la bande")},
+        {QStringLiteral("Ajouter / retirer une réplique de la sélection"), QStringLiteral("%1 + Clic  (ou Maj + Clic)")
+            .arg(QKeySequence(Qt::CTRL).toString(QKeySequence::NativeText).trimmed())},
+        {QStringLiteral("Tout sélectionner / Tout désélectionner"), QStringLiteral("%1 / Échap")
+            .arg(QKeySequence(QKeySequence::SelectAll).toString(QKeySequence::NativeText))},
+        {QStringLiteral("Déplacer des répliques entre les pistes ou dans le temps"), QStringLiteral("Glisser à la souris (Maj : désactiver le magnétisme)")},
+        {QStringLiteral("Envoyer la sélection vers la Piste 1 à 4"), QStringLiteral("Alt + 1…4  ou  Alt + Clic sur Piste 1…4")},
+        {QStringLiteral("Copier / Couper / Coller / Dupliquer"), QStringLiteral("%1 / %2 / %3 / %4")
+            .arg(QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText),
+                 QKeySequence(QKeySequence::Cut).toString(QKeySequence::NativeText),
+                 QKeySequence(QKeySequence::Paste).toString(QKeySequence::NativeText),
+                 QKeySequence(Qt::CTRL | Qt::Key_D).toString(QKeySequence::NativeText))},
+        {QStringLiteral("Caler l’entrée / la sortie de la réplique au curseur"), QStringLiteral("I / O  (ou [ / ])")},
+        {QStringLiteral("Scinder / Fusionner des répliques"), QStringLiteral("%1 / %2")
+            .arg(QKeySequence(Qt::CTRL | Qt::Key_K).toString(QKeySequence::NativeText),
+                 QKeySequence(Qt::CTRL | Qt::Key_J).toString(QKeySequence::NativeText))},
+        {QStringLiteral("Insérer une réplique à la barre rouge"), QStringLiteral("Entrée  ou  Double-clic dans une piste")},
+        {QStringLiteral("Éditer le texte directement dans la bande"), QStringLiteral("Double-clic sur réplique, clic sur sélection ou F2")},
         {QStringLiteral("Passer à la réplique suivante / précédente en édition"), QStringLiteral("Tab / Maj + Tab")},
-        {QStringLiteral("Scinder une réplique"), QKeySequence(Qt::CTRL | Qt::Key_K).toString(QKeySequence::NativeText)},
-        {QStringLiteral("Ajouter un changement de plan"), QKeySequence(Qt::CTRL | Qt::Key_M).toString(QKeySequence::NativeText)},
-        {QStringLiteral("Supprimer la réplique sélectionnée"), QStringLiteral("Suppr / Retour arrière")},
+        {QStringLiteral("Ajouter / Déplacer / Supprimer un changement de plan"), QStringLiteral("%1 / Glisser le fanion / Suppr")
+            .arg(QKeySequence(Qt::CTRL | Qt::Key_M).toString(QKeySequence::NativeText))},
+        {QStringLiteral("Supprimer la sélection (répliques, morceau ou plan)"), QStringLiteral("Suppr / Retour arrière")},
         {QStringLiteral("Réplique ou plan précédent / suivant"), QStringLiteral("← / →")},
         {QStringLiteral("Avancer ou reculer d’une image"), QStringLiteral("Alt + ←/→  ou  Maj + ←/→")},
         {QStringLiteral("Zoomer / Dézoomer sur la bande"), QStringLiteral("Molette à crans  ou  + / −")},
@@ -6242,6 +6645,26 @@ void MainWindow::exportVideoWithRhythm() {
     prepare_export_combo(codec_combo);
     codec_form->addRow(QStringLiteral("Encodeur :"), codec_combo);
 
+    QComboBox* audio_track_combo = nullptr;
+    if (!me_stem_path_.isEmpty() || !vocals_stem_path_.isEmpty()) {
+        audio_track_combo = new QComboBox(form_card);
+        prepare_export_combo(audio_track_combo);
+        audio_track_combo->addItem(QStringLiteral("Avec voix (Audio d’origine)"), QString{});
+        if (!me_stem_path_.isEmpty()) {
+            audio_track_combo->addItem(QStringLiteral("Sans voix (M&E / Instrumental)"), me_stem_path_);
+            if (audio_monitor_mode_ == AudioMonitorMode::Instrumental) {
+                audio_track_combo->setCurrentIndex(audio_track_combo->count() - 1);
+            }
+        }
+        if (!vocals_stem_path_.isEmpty()) {
+            audio_track_combo->addItem(QStringLiteral("Voix seules"), vocals_stem_path_);
+            if (audio_monitor_mode_ == AudioMonitorMode::VocalsOnly) {
+                audio_track_combo->setCurrentIndex(audio_track_combo->count() - 1);
+            }
+        }
+        codec_form->addRow(QStringLiteral("Piste audio :"), audio_track_combo);
+    }
+
     auto* export_effects = new QCheckBox(QStringLiteral("Reproduire l’habillage du mode plein écran (fond flouté et vignettage)"), form_card);
     export_effects->setChecked(true);
     export_effects->setToolTip(QStringLiteral(
@@ -6362,6 +6785,7 @@ void MainWindow::exportVideoWithRhythm() {
     QTimer::singleShot(0, &codec_dialog, refresh_encoders);
     if (codec_dialog.exec() != QDialog::Accepted) return;
     const QString encoder = codec_combo->currentData().toString();
+    const QString custom_export_audio = audio_track_combo ? audio_track_combo->currentData().toString() : QString{};
     const bool include_export_effects = export_effects->isChecked();
     const QSize output_resolution = resolution_combo->currentData().toSize();
     const int output_width = output_resolution.width();
@@ -6443,10 +6867,18 @@ void MainWindow::exportVideoWithRhythm() {
         << QStringLiteral("-f") << QStringLiteral("rawvideo")
         << QStringLiteral("-pixel_format") << QStringLiteral("rgba")
         << QStringLiteral("-video_size") << raw_size << QStringLiteral("-framerate") << fps_rational
-        << QStringLiteral("-i") << QStringLiteral("-") << QStringLiteral("-filter_complex") << filter
-        << QStringLiteral("-map") << QStringLiteral("[v]") << QStringLiteral("-map") << QStringLiteral("0:a?")
-        << QStringLiteral("-shortest") << QStringLiteral("-r") << fps_rational
-        << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");
+        << QStringLiteral("-i") << QStringLiteral("-");
+    const bool use_custom_audio = !custom_export_audio.isEmpty() && QFileInfo::exists(custom_export_audio);
+    if (use_custom_audio) {
+        args << QStringLiteral("-i") << custom_export_audio;
+    }
+    const QString audio_map_spec = use_custom_audio
+        ? QStringLiteral("%1:a:0").arg(include_export_effects ? 3 : 2)
+        : QStringLiteral("0:a?");
+    args << QStringLiteral("-filter_complex") << filter
+         << QStringLiteral("-map") << QStringLiteral("[v]") << QStringLiteral("-map") << audio_map_spec
+         << QStringLiteral("-shortest") << QStringLiteral("-r") << fps_rational
+         << QStringLiteral("-pix_fmt") << QStringLiteral("yuv420p");
     args += videoExportCodecArguments(encoder, output_width, output_height);
     if (extension == QStringLiteral("avi")) {
         args << QStringLiteral("-c:a") << (has_encoder(QStringLiteral("libmp3lame")) ? QStringLiteral("libmp3lame") : QStringLiteral("pcm_s16le"));
@@ -6629,15 +7061,55 @@ void MainWindow::finishVideoExport(int exit_code, QProcess::ExitStatus status) {
 
 void MainWindow::removeSelectedLine() {
     if (timeline_ && timeline_->isEditingText()) timeline_->commitOrCancelEdit(true);
-    if (!document_ || lines_table_->currentRow() < 0) return;
-    const int row = lines_table_->currentRow();
-    if (QMessageBox::question(this, QStringLiteral("Supprimer la réplique"),
-                              QStringLiteral("Supprimer la réplique sélectionnée ?")) != QMessageBox::Yes) return;
+    if (!document_) return;
+    if (timeline_ && timeline_->selectedMarker() >= 0 &&
+        timeline_->selectedMarker() < static_cast<int>(document_->markers().size())) {
+        const int m_idx = timeline_->selectedMarker();
+        const QString tc_text = qstr(document_->markers()[static_cast<std::size_t>(m_idx)].timecode.format());
+        timeline_->clearMarkerSelection();
+        if (document_->remove_marker(static_cast<std::size_t>(m_idx))) {
+            setDirty(true);
+            timeline_->updateMarkersCache();
+            status_label_->setText(QStringLiteral("Changement de plan supprimé (%1).").arg(tc_text));
+        }
+        return;
+    }
+    std::vector<int> rows_to_delete;
+    if (timeline_) {
+        if (timeline_->selectedLine() >= 0) rows_to_delete.push_back(timeline_->selectedLine());
+        for (int extra : timeline_->extraSelectedLines()) rows_to_delete.push_back(extra);
+    }
+    if (lines_table_ && lines_table_->selectionModel()) {
+        for (const QModelIndex& idx : lines_table_->selectionModel()->selectedRows()) {
+            rows_to_delete.push_back(idx.row());
+        }
+    }
+    if (rows_to_delete.empty() && lines_table_->currentRow() >= 0) {
+        rows_to_delete.push_back(lines_table_->currentRow());
+    }
+    std::sort(rows_to_delete.begin(), rows_to_delete.end());
+    rows_to_delete.erase(std::unique(rows_to_delete.begin(), rows_to_delete.end()), rows_to_delete.end());
+    rows_to_delete.erase(
+        std::remove_if(rows_to_delete.begin(), rows_to_delete.end(), [&](int r) {
+            return r < 0 || r >= static_cast<int>(document_->lines().size());
+        }),
+        rows_to_delete.end());
+    if (rows_to_delete.empty()) return;
+
+    const QString prompt = rows_to_delete.size() == 1
+        ? QStringLiteral("Supprimer la réplique sélectionnée ?")
+        : QStringLiteral("Supprimer les %1 répliques sélectionnées ?").arg(static_cast<qulonglong>(rows_to_delete.size()));
+    if (QMessageBox::question(this, QStringLiteral("Supprimer"), prompt) != QMessageBox::Yes) return;
     try {
-        document_->remove_line(document_->lines()[static_cast<std::size_t>(row)]);
+        for (auto it = rows_to_delete.rbegin(); it != rows_to_delete.rend(); ++it) {
+            document_->remove_line(document_->lines()[static_cast<std::size_t>(*it)]);
+        }
+        if (timeline_) timeline_->setExtraSelectedLines({});
         setDirty(true);
         refreshTable();
-        status_label_->setText(QStringLiteral("Réplique supprimée."));
+        status_label_->setText(rows_to_delete.size() == 1
+            ? QStringLiteral("Réplique supprimée.")
+            : QStringLiteral("%1 répliques supprimées.").arg(static_cast<qulonglong>(rows_to_delete.size())));
     } catch (const std::exception& error) {
         QMessageBox::critical(this, QStringLiteral("Suppression impossible"), QString::fromUtf8(error.what()));
     }
@@ -6919,8 +7391,16 @@ void MainWindow::togglePlayPause() {
             QColor(QStringLiteral("#111113")), 15));
         return;
     }
-    if (player_->playbackState() == QMediaPlayer::PlayingState) player_->pause();
-    else player_->play();
+    if (player_->playbackState() == QMediaPlayer::PlayingState) {
+        player_->pause();
+        syncStemPlayersTransport();
+    } else {
+        if (player_->playbackRate() != 1.0) {
+            player_->setPlaybackRate(1.0);
+        }
+        player_->play();
+        syncStemPlayersTransport();
+    }
 }
 
 void MainWindow::dispatchMediaSeek(qint64 target, bool force_exact) {
@@ -6957,6 +7437,7 @@ void MainWindow::dispatchMediaSeek(qint64 target, bool force_exact) {
         last_dispatched_seek_frame_ = frame_idx;
         playback_seek_pending_ = true;
         player_->setPosition(target);
+        syncStemPlayersPosition(target, true);
         if (seek_coalesce_timer_) seek_coalesce_timer_->start(90);
     } else {
         // Do NOT cancel the in-flight seek! Let videoFrameChanged finish its frame and immediately chain this target!
@@ -6989,6 +7470,7 @@ void MainWindow::flushPendingMediaSeek() {
     last_dispatched_seek_frame_ = qRound64(static_cast<double>(target) * fps / 1000.0);
     playback_seek_pending_ = true;
     player_->setPosition(target);
+    syncStemPlayersPosition(target, true);
 }
 
 void MainWindow::seekTimeline(qint64 position_ms) {
@@ -7000,6 +7482,7 @@ void MainWindow::seekTimeline(qint64 position_ms) {
     const bool is_playing = (player_->playbackState() == QMediaPlayer::PlayingState);
     if (is_playing) playback_clock_.restart();
     updatePosition(target);
+    syncStemPlayersPosition(target, true);
     dispatchMediaSeek(target, is_playing);
 }
 
@@ -7110,7 +7593,9 @@ void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
     for (const auto& url : event->mimeData()->urls()) {
         if (!url.isLocalFile()) continue;
         const QString suffix = QFileInfo(url.toLocalFile()).suffix().toLower();
-        if (suffix == QStringLiteral("detx") || suffix == QStringLiteral("xml") || isSupportedVideoSuffix(suffix)) {
+        if (suffix == QStringLiteral("detx") || suffix == QStringLiteral("xml") ||
+            suffix == QStringLiteral("srt") || suffix == QStringLiteral("vtt") ||
+            isSupportedVideoSuffix(suffix)) {
             event->acceptProposedAction();
             return;
         }
@@ -7121,6 +7606,7 @@ void MainWindow::dropEvent(QDropEvent* event) {
     if (!event->mimeData()->hasUrls()) return;
     QString dropped_detx;
     QString dropped_video;
+    QString dropped_srt;
     for (const auto& url : event->mimeData()->urls()) {
         if (!url.isLocalFile()) continue;
         const QFileInfo info(url.toLocalFile());
@@ -7128,6 +7614,8 @@ void MainWindow::dropEvent(QDropEvent* event) {
         const QString suffix = info.suffix().toLower();
         if (dropped_detx.isEmpty() && (suffix == QStringLiteral("detx") || suffix == QStringLiteral("xml"))) {
             dropped_detx = info.absoluteFilePath();
+        } else if (dropped_srt.isEmpty() && (suffix == QStringLiteral("srt") || suffix == QStringLiteral("vtt"))) {
+            dropped_srt = info.absoluteFilePath();
         } else if (dropped_video.isEmpty() && isSupportedVideoSuffix(suffix)) {
             dropped_video = info.absoluteFilePath();
         }
@@ -7136,6 +7624,7 @@ void MainWindow::dropEvent(QDropEvent* event) {
         if (!confirmDiscardChanges()) return;
         loadDocument(dropped_detx);
         if (!dropped_video.isEmpty() && document_) loadVideo(dropped_video);
+        if (!dropped_srt.isEmpty() && document_) importSrtSubtitles(dropped_srt);
         event->acceptProposedAction();
     } else if (!dropped_video.isEmpty()) {
         if (!document_) {
@@ -7150,7 +7639,11 @@ void MainWindow::dropEvent(QDropEvent* event) {
         }
         showEditor();
         loadVideo(dropped_video);
+        if (!dropped_srt.isEmpty()) importSrtSubtitles(dropped_srt);
         event->acceptProposedAction();
+    } else if (!dropped_srt.isEmpty()) {
+        event->acceptProposedAction();
+        importSrtSubtitles(dropped_srt);
     }
 }
 
@@ -7271,6 +7764,133 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
             }
         }
         if (in_this_window && active_rythmo_window && !editing_text) {
+            if ((key->key() == Qt::Key_Backspace || key->key() == Qt::Key_Delete) &&
+                key->modifiers() == Qt::NoModifier) {
+                removeSelectedLine();
+                event->accept();
+                return true;
+            }
+            if (key->matches(QKeySequence::Copy)) {
+                copySelection(false);
+                event->accept();
+                return true;
+            }
+            if (key->matches(QKeySequence::Cut)) {
+                cutSelection(false);
+                event->accept();
+                return true;
+            }
+            if (key->matches(QKeySequence::Paste)) {
+                pasteClipboard();
+                event->accept();
+                return true;
+            }
+            if (key->key() == Qt::Key_D && key->modifiers() == Qt::ControlModifier) {
+                duplicateSelection(false);
+                event->accept();
+                return true;
+            }
+            if (key->matches(QKeySequence::SelectAll)) {
+                if (timeline_) timeline_->selectAllCues();
+                if (lines_table_) {
+                    const QSignalBlocker blocker(lines_table_);
+                    lines_table_->selectAll();
+                }
+                event->accept();
+                return true;
+            }
+            if (key->key() == Qt::Key_J && key->modifiers() == Qt::ControlModifier) {
+                mergeSelectedLines();
+                event->accept();
+                return true;
+            }
+            if (key->modifiers() == Qt::AltModifier &&
+                key->key() >= Qt::Key_1 && key->key() <= Qt::Key_4) {
+                const int target_track = key->key() - Qt::Key_1;
+                selected_timeline_track_ = target_track;
+                updateTrackPills();
+                std::vector<int> rows = timeline_ ? timeline_->allSelectedLines() : std::vector<int>{};
+                if (rows.empty() && lines_table_ && lines_table_->selectionModel()) {
+                    for (const QModelIndex& idx : lines_table_->selectionModel()->selectedRows()) {
+                        rows.push_back(idx.row());
+                    }
+                }
+                if (!rows.empty()) {
+                    moveLinesSelection(rows, 0, 0, target_track);
+                } else if (timeline_) {
+                    timeline_->setSelection(-1, target_track);
+                    status_label_->setText(QStringLiteral("Piste %1 active").arg(target_track + 1));
+                }
+                event->accept();
+                return true;
+            }
+            const bool in_editor_or_fullscreen =
+                (page_stack_ && page_stack_->currentWidget() == editor_widget_) ||
+                (full_screen_host_ && full_screen_host_->isVisible());
+            if (in_editor_or_fullscreen && key->modifiers() == Qt::NoModifier) {
+                if (key->key() == Qt::Key_I || key->key() == Qt::Key_BracketLeft) {
+                    trimSelectedCueToPlayhead(true);
+                    event->accept();
+                    return true;
+                }
+                if (key->key() == Qt::Key_O || key->key() == Qt::Key_BracketRight) {
+                    trimSelectedCueToPlayhead(false);
+                    event->accept();
+                    return true;
+                }
+                if (key->key() == Qt::Key_V) {
+                    toggleAudioMonitorMode();
+                    event->accept();
+                    return true;
+                }
+                if (key->key() == Qt::Key_R) {
+                    triggerStudioPreRoll();
+                    event->accept();
+                    return true;
+                }
+                if (key->key() == Qt::Key_K) {
+                    if (player_) {
+                        player_->setPlaybackRate(1.0);
+                        if (player_->playbackState() == QMediaPlayer::PlayingState) {
+                            player_->pause();
+                        }
+                        syncStemPlayersTransport();
+                        status_label_->setText(QStringLiteral("Pause studio"));
+                    }
+                    event->accept();
+                    return true;
+                }
+                if (key->key() == Qt::Key_L) {
+                    if (player_) {
+                        if (player_->playbackState() != QMediaPlayer::PlayingState) {
+                            player_->setPlaybackRate(1.0);
+                            togglePlayPause();
+                            status_label_->setText(QStringLiteral("Lecture studio · 1,0×"));
+                        } else {
+                            const qreal cur = player_->playbackRate();
+                            const qreal next = (cur < 1.25) ? 1.5 : (cur < 1.75 ? 2.0 : 1.0);
+                            playback_anchor_position_ms_ = current_position_ms_;
+                            playback_clock_.restart();
+                            player_->setPlaybackRate(next);
+                            syncStemPlayersTransport();
+                            status_label_->setText(QStringLiteral("Navette avant · %1×")
+                                .arg(next, 0, 'f', 1).replace(QLatin1Char('.'), QLatin1Char(',')));
+                        }
+                    }
+                    event->accept();
+                    return true;
+                }
+                if (key->key() == Qt::Key_J) {
+                    if (player_) {
+                        if (player_->playbackRate() != 1.0) player_->setPlaybackRate(1.0);
+                        const qint64 back_ms = std::max<qint64>(0, current_position_ms_ - 2000);
+                        seekTimeline(back_ms);
+                        status_label_->setText(QStringLiteral("Retour rapide −2,0 s"));
+                    }
+                    event->accept();
+                    return true;
+                }
+            }
             if (key->matches(QKeySequence::Undo)) {
                 undoLastChange();
                 event->accept();

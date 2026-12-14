@@ -1,4 +1,6 @@
 #include "rythmo/detx.hpp"
+#include "rythmo/shot_detector.hpp"
+#include "rythmo/srt.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -203,5 +205,115 @@ int main() {
     rejected = false;
     try { (void)DetxDocument::from_string(too_deep); } catch (const DetxFormatError&) { rejected = true; }
     assert(rejected);
+
+    // SRT parser, Windows-1252 decoding, tag cleaning, overlap clamping & Piste 1 batch import
+    const std::string raw_srt =
+        "\xEF\xBB\xBF"
+        "1\r\n"
+        "00:00:01,000 --> 00:00:03,200\r\n"
+        "<i>{\\an8}Hello &amp; welcome</i>\r\n"
+        "to <font color=\"#ffffff\">Nod-Kraï!</font>\r\n"
+        "\r\n"
+        "2\r\n"
+        "00:00:03,120 --> 00:00:05,000\r\n"
+        "- Watch out!\r\n";
+    const auto parsed_cues = parse_srt(raw_srt);
+    assert(parsed_cues.size() == 2);
+    assert(parsed_cues[0].start_ms == 1000 && parsed_cues[0].end_ms == 3200);
+    assert(parsed_cues[0].text == "Hello & welcome to Nod-Kraï!");
+    assert(parsed_cues[1].text == "Watch out!");
+
+    // Windows-1252 French byte sequence ("C\x92est l\x9Cuvre") -> UTF-8 "C’est l’œuvre"
+    const std::string cp1252_srt = "1\n00:00:02,000 --> 00:00:04,000\nC\x92" "est l\x92\x9C" "uvre.\n";
+    const auto cp1252_cues = parse_srt(cp1252_srt);
+    assert(cp1252_cues.size() == 1);
+    assert(cp1252_cues[0].text == "C’est l’œuvre.");
+
+    // Broadcast 01:00:00:00 offset auto-detection & Track 0 (Piste 1) non-overlapping conversion
+    const Timecode smpte_hour{1, 0, 0, 0};
+    assert(!srt_uses_embedded_video_start(parsed_cues, smpte_hour, 25));
+    auto sync_specs = srt_cues_to_sync_lines(parsed_cues, "hero", 0, 25, smpte_hour);
+    assert(sync_specs.size() == 2);
+    assert(sync_specs[0].segments.front().start.format() == "01:00:01:00");
+    // Cue 1 originally ended at 3.20s (frame 80), clamped cleanly to Cue 2's start at 3.12s (frame 78)
+    assert(sync_specs[0].segments.back().end.format() == "01:00:03:03");
+    assert(sync_specs[1].segments.front().start.format() == "01:00:03:03");
+
+    // Multi-segment internal articulation batch insert & validation
+    auto batch_doc = DetxDocument::create(25);
+    batch_doc.add_role("en_voice", "Voix EN", "#60A5FA");
+    SyncLineSpec articulated;
+    articulated.role_id = "en_voice";
+    articulated.track = 0;
+    articulated.segments.push_back({"First clause, ", Timecode{0, 0, 2, 0}, Timecode{0, 0, 3, 5}});
+    articulated.segments.push_back({"second clause.", Timecode{0, 0, 3, 5}, Timecode{0, 0, 4, 20}});
+    assert(batch_doc.add_lines_batch({articulated}, true, 0) == 1);
+    assert(batch_doc.lines().size() == 1);
+    assert(batch_doc.lines()[0].text_segments.size() == 2);
+    assert(batch_doc.lines()[0].lipsyncs.size() == 3);
+    assert(batch_doc.add_shot_markers_batch({Timecode{0, 0, 1, 10}, Timecode{0, 0, 5, 0}}, true) == 2);
+    assert(batch_doc.validate().empty());
+
+    // ShotCutAnalyzer: detects real scene cuts while rejecting transient 2-frame flashes
+    ShotCutAnalyzer detector(25, ShotSensitivity::Studio, Timecode{0, 0, 0, 0});
+    std::vector<std::uint8_t> scene_a(ShotCutAnalyzer::kFrameBytes, 32);
+    std::vector<std::uint8_t> flash_frame(ShotCutAnalyzer::kFrameBytes, 245);
+    std::vector<std::uint8_t> scene_b(ShotCutAnalyzer::kFrameBytes, 0);
+    for (std::size_t idx = 0; idx < ShotCutAnalyzer::kFrameBytes; ++idx) {
+        scene_b[idx] = static_cast<std::uint8_t>(155 + ((idx % 160) / 4));
+    }
+    for (int f = 0; f < 20; ++f) detector.feed_bytes(scene_a.data(), scene_a.size());
+    // 2-frame white camera/explosion flash at frames 20..21 returning to scene_a -> must be rejected!
+    detector.feed_bytes(flash_frame.data(), flash_frame.size());
+    detector.feed_bytes(flash_frame.data(), flash_frame.size());
+    for (int f = 22; f < 40; ++f) detector.feed_bytes(scene_a.data(), scene_a.size());
+    // Genuine hard cut to scene_b at frame 40 -> must be detected at exact frame 40 (00:00:01:15 @ 25fps)!
+    for (int f = 40; f < 60; ++f) detector.feed_bytes(scene_b.data(), scene_b.size());
+    detector.finish();
+    const auto cut_tcs = detector.cut_timecodes();
+    assert(cut_tcs.size() == 1);
+    assert(cut_tcs[0].format() == "00:00:01:15");
+
+    // Moving & deleting shot markers keeps XML sorted and valid
+    assert(batch_doc.markers().size() == 2);
+    const std::size_t moved_idx = batch_doc.set_marker_timecode(0, Timecode{0, 0, 6, 12});
+    assert(moved_idx == 1);
+    assert(batch_doc.markers()[1].timecode.format() == "00:00:06:12");
+    assert(batch_doc.validate().empty());
+    assert(batch_doc.remove_marker(moved_idx));
+    assert(batch_doc.markers().size() == 1);
+    assert(batch_doc.validate().empty());
+
+    // Cutting a middle sub-segment ("morceau de réplique") splits surviving left & right segments cleanly
+    SyncLineSpec three_part;
+    three_part.role_id = "en_voice";
+    three_part.track = 1;
+    three_part.segments.push_back({"Part A ", Timecode{0, 0, 10, 0}, Timecode{0, 0, 11, 0}});
+    three_part.segments.push_back({"Part B ", Timecode{0, 0, 11, 0}, Timecode{0, 0, 12, 0}});
+    three_part.segments.push_back({"Part C", Timecode{0, 0, 12, 0}, Timecode{0, 0, 13, 0}});
+    assert(batch_doc.add_lines_batch({three_part}, true, 1) == 1);
+    assert(batch_doc.lines().size() == 2);
+    assert(batch_doc.remove_line_segment(1, 1, 1));
+    assert(batch_doc.lines().size() == 3);
+    assert(batch_doc.lines()[1].text == "Part A ");
+    assert(batch_doc.lines()[2].text == "Part C");
+    assert(batch_doc.validate().empty());
+
+    // Group move across tracks + timecode delta keeps XML events sorted and valid
+    const auto moved_group = batch_doc.move_lines({1, 2}, -200, 0, 3);
+    assert(moved_group.size() == 2);
+    assert(batch_doc.lines()[moved_group[0]].track == 3);
+    assert(batch_doc.lines()[moved_group[1]].track == 3);
+    assert(batch_doc.lines()[moved_group[0]].lipsyncs.front().timecode.format() == "00:00:02:00");
+    assert(batch_doc.validate().empty());
+
+    // Merging selected cues combines text & spans and preserves DetX validity
+    const int merged_idx = batch_doc.merge_lines({moved_group[0], moved_group[1]});
+    assert(merged_idx >= 0);
+    assert(batch_doc.lines().size() == 2);
+    assert(batch_doc.lines()[static_cast<std::size_t>(merged_idx)].track == 3);
+    assert(batch_doc.lines()[static_cast<std::size_t>(merged_idx)].text == "Part A Part C");
+    assert(batch_doc.validate().empty());
+
     std::cout << "all C++ DetX tests passed\n";
 }

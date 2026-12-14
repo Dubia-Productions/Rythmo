@@ -206,9 +206,20 @@ void RhythmTimelineWidget::setDocument(const DetxDocument* document, Timecode vi
     duration_ms_ = std::max<qint64>(0, duration_ms);
     if (ruler_basis_changed) ruler_label_cache_.clear();
     if (!document_ || selected_line_ >= static_cast<int>(document_->lines().size())) selected_line_ = -1;
+    if (!document_ || selected_marker_ >= static_cast<int>(document_->markers().size())) selected_marker_ = -1;
+    if (!document_) {
+        extra_selected_lines_.clear();
+    } else {
+        const int total_lines = static_cast<int>(document_->lines().size());
+        extra_selected_lines_.erase(
+            std::remove_if(extra_selected_lines_.begin(), extra_selected_lines_.end(),
+                           [total_lines](int idx) { return idx < 0 || idx >= total_lines; }),
+            extra_selected_lines_.end());
+    }
     hovered_line_ = -1;
     hovered_edge_line_ = -1;
     hovered_edge_sign_ = -1;
+    hovered_marker_ = -1;
     rebuildSceneCache();
     update();
 }
@@ -876,10 +887,11 @@ void RhythmTimelineWidget::resizeEvent(QResizeEvent* event) {
 }
 
 void RhythmTimelineWidget::leaveEvent(QEvent* event) {
-    if (hovered_line_ != -1 || hovered_edge_line_ != -1 || hovered_playhead_) {
+    if (hovered_line_ != -1 || hovered_edge_line_ != -1 || hovered_marker_ != -1 || hovered_playhead_) {
         hovered_line_ = -1;
         hovered_edge_line_ = -1;
         hovered_edge_sign_ = -1;
+        hovered_marker_ = -1;
         hovered_playhead_ = false;
         update();
     }
@@ -890,8 +902,187 @@ void RhythmTimelineWidget::setDeleteHandler(std::function<void(int)> handler) {
     delete_handler_ = std::move(handler);
 }
 
+void RhythmTimelineWidget::setDeleteSegmentHandler(std::function<void(int, std::size_t, std::size_t)> handler) {
+    delete_segment_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setCopyHandler(std::function<void(bool)> handler) {
+    copy_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setCutHandler(std::function<void(bool)> handler) {
+    cut_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setPasteAtHandler(std::function<void(int, qint64)> handler) {
+    paste_at_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setDuplicateHandler(std::function<void(bool)> handler) {
+    duplicate_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setCanPasteHandler(std::function<bool()> handler) {
+    can_paste_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setMoveLinesHandler(
+    std::function<std::vector<int>(const std::vector<int>&, qint64, int, int)> handler) {
+    move_lines_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setMergeHandler(std::function<void()> handler) {
+    merge_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setAssignRoleHandler(std::function<void(const std::string&)> handler) {
+    assign_role_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setTrimToPlayheadHandler(std::function<void(bool)> handler) {
+    trim_to_playhead_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::updateLinesTrackFast(const std::vector<int>& indices, int explicit_track) {
+    if (!document_) return;
+    for (int idx : indices) {
+        if (idx < 0 || idx >= static_cast<int>(cached_lines_.size()) ||
+            idx >= static_cast<int>(document_->lines().size())) continue;
+        cached_lines_[static_cast<std::size_t>(idx)].track =
+            (explicit_track >= 0) ? std::clamp(explicit_track, 0, 3)
+                                  : document_->lines()[static_cast<std::size_t>(idx)].track;
+    }
+    update();
+}
+
+std::vector<int> RhythmTimelineWidget::allSelectedLines() const {
+    std::vector<int> out;
+    if (selected_line_ >= 0) out.push_back(selected_line_);
+    for (int extra : extra_selected_lines_) {
+        if (extra >= 0) out.push_back(extra);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+void RhythmTimelineWidget::selectAllCues() {
+    if (!document_ || document_->lines().empty()) return;
+    selected_marker_ = -1;
+    extra_selected_lines_.clear();
+    const int n = static_cast<int>(document_->lines().size());
+    extra_selected_lines_.reserve(static_cast<std::size_t>(std::max(0, n - 1)));
+    for (int i = 0; i + 1 < n; ++i) extra_selected_lines_.push_back(i);
+    selected_line_ = n - 1;
+    selected_cue_ = -1;
+    if (selection_handler_) selection_handler_(selected_line_, selected_track_);
+    update();
+}
+
+qint64 RhythmTimelineWidget::snapPositionMs(qint64 raw_ms, int exclude_line, bool bypass_snap,
+                                            qint64* out_snap_indicator) const {
+    if (out_snap_indicator) *out_snap_indicator = -1;
+    if (!magnetic_snap_enabled_ || bypass_snap || width() <= left_margin + right_margin) {
+        return std::max<qint64>(0, raw_ms);
+    }
+    const int plot_width = std::max(1, width() - left_margin - right_margin);
+    const qint64 snap_tol_ms = std::max<qint64>(
+        12, qRound64(7.0 * static_cast<double>(visible_duration_ms_) / plot_width));
+
+    qint64 best_target = raw_ms;
+    qint64 best_dist = snap_tol_ms + 1;
+    auto consider = [&](qint64 candidate_ms) {
+        const qint64 d = std::abs(candidate_ms - raw_ms);
+        if (d < best_dist) {
+            best_dist = d;
+            best_target = candidate_ms;
+        }
+    };
+
+    // 1. Snap to Red Playhead
+    consider(playhead_ms_);
+
+    // 2. Snap to Shot Markers
+    for (const auto& m : cached_markers_) {
+        consider(m.position_ms);
+    }
+
+    // 3. Snap to Nearby Cue Starts & Ends
+    for (int i = 0; i < static_cast<int>(cached_lines_.size()); ++i) {
+        if (i == exclude_line) continue;
+        if (std::find(extra_selected_lines_.begin(), extra_selected_lines_.end(), i) != extra_selected_lines_.end()) {
+            continue;
+        }
+        const auto& ln = cached_lines_[static_cast<std::size_t>(i)];
+        if (ln.signs.empty()) continue;
+        consider(ln.min_ms);
+        consider(ln.max_ms);
+    }
+
+    if (best_dist <= snap_tol_ms) {
+        if (out_snap_indicator) *out_snap_indicator = best_target;
+        return std::max<qint64>(0, best_target);
+    }
+    return std::max<qint64>(0, raw_ms);
+}
+
+int RhythmTimelineWidget::selectedLineCueCount() const noexcept {
+    if (selected_line_ < 0 || selected_line_ >= static_cast<int>(cached_lines_.size())) return 0;
+    return static_cast<int>(cached_lines_[static_cast<std::size_t>(selected_line_)].cues.size());
+}
+
+std::pair<std::size_t, std::size_t> RhythmTimelineWidget::selectedCueSegmentRange() const noexcept {
+    if (selected_line_ < 0 || selected_line_ >= static_cast<int>(cached_lines_.size())) return {0, 0};
+    const auto& cues = cached_lines_[static_cast<std::size_t>(selected_line_)].cues;
+    if (selected_cue_ < 0 || selected_cue_ >= static_cast<int>(cues.size())) return {0, 0};
+    const auto& cue = cues[static_cast<std::size_t>(selected_cue_)];
+    return {cue.first_segment, cue.segment_count};
+}
+
+void RhythmTimelineWidget::setExtraSelectedLines(std::vector<int> line_indices) {
+    extra_selected_lines_ = std::move(line_indices);
+    update();
+}
+
+void RhythmTimelineWidget::setMarkerMoveHandler(std::function<int(int, qint64)> handler) {
+    marker_move_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setMarkerDeleteHandler(std::function<void(int)> handler) {
+    marker_delete_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::setClearAllShotsHandler(std::function<void()> handler) {
+    clear_all_shots_handler_ = std::move(handler);
+}
+
+void RhythmTimelineWidget::updateMarkersCache() {
+    cached_markers_.clear();
+    if (document_) {
+        cached_markers_.reserve(document_->markers().size());
+        for (const auto& marker : document_->markers()) {
+            cached_markers_.push_back({positionForTimecode(marker.timecode), marker.kind == "loop"});
+        }
+        if (selected_marker_ >= static_cast<int>(cached_markers_.size())) selected_marker_ = -1;
+        if (hovered_marker_ >= static_cast<int>(cached_markers_.size())) hovered_marker_ = -1;
+    } else {
+        selected_marker_ = -1;
+        hovered_marker_ = -1;
+    }
+    rebuildNavTargets();
+    update();
+}
+
+void RhythmTimelineWidget::clearMarkerSelection() {
+    if (selected_marker_ != -1) {
+        selected_marker_ = -1;
+        update();
+    }
+}
+
 void RhythmTimelineWidget::setSelection(int line_index, int track) {
     const int clamped_track = std::clamp(track, 0, 3);
+    if (line_index >= 0) selected_marker_ = -1;
     if (selected_line_ == line_index && selected_track_ == clamped_track) return;
     selected_line_ = line_index;
     selected_track_ = clamped_track;
@@ -1134,7 +1325,10 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
             }
 
             const int lane_y = ruler_height + line.track * lane_height;
-            const bool selected = !clean_presentation_ && line_index == selected_line_;
+            const bool selected = !clean_presentation_ &&
+                (line_index == selected_line_ ||
+                 std::find(extra_selected_lines_.begin(), extra_selected_lines_.end(), line_index) != extra_selected_lines_.end());
+            const bool multi_segment_line = line.cues.size() > 1;
             const bool hovered = !clean_presentation_ && line_index == hovered_line_;
             const int block_y = lane_y + 4;
             const int block_height = std::max(22, lane_height - 8);
@@ -1236,11 +1430,18 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
                             } else {
                                 painter.setBrush(Qt::NoBrush);
                             }
-                            const QColor hi_border = selected
-                                ? QColor(QStringLiteral("#D4D4DC"))
-                                : (hovered ? QColor(QStringLiteral("#52525E"))
-                                           : blend_color(QColor(QStringLiteral("#3A3A44")), line.role_color, 0.45));
-                            painter.setPen(QPen(hi_border, selected ? 1.4 : 1.0));
+                            const bool focused_sub_segment = !clean_presentation_ &&
+                                multi_segment_line &&
+                                line_index == selected_line_ &&
+                                cue_index == selected_cue_ &&
+                                extra_selected_lines_.empty();
+                            const QColor hi_border = focused_sub_segment
+                                ? QColor(QStringLiteral("#93C5FD"))
+                                : (selected
+                                    ? QColor(QStringLiteral("#D4D4DC"))
+                                    : (hovered ? QColor(QStringLiteral("#52525E"))
+                                               : blend_color(QColor(QStringLiteral("#3A3A44")), line.role_color, 0.45)));
+                            painter.setPen(QPen(hi_border, focused_sub_segment ? 1.8 : (selected ? 1.4 : 1.0)));
                             painter.drawRoundedRect(block.adjusted(0.5, 0.5, -0.5, -0.5), 5.0, 5.0);
                             painter.setRenderHint(QPainter::Antialiasing, false);
                         }
@@ -1420,17 +1621,58 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
         }
         painter.restore();
 
-        for (const auto& marker : cached_markers_) {
+        for (std::size_t mi = 0; mi < cached_markers_.size(); ++mi) {
+            const auto& marker = cached_markers_[mi];
             const qint64 marker_ms = marker.position_ms;
             if (marker_ms < visible_start_ms || marker_ms > visible_end_ms) continue;
             const int xi = qRound(x_for_ms_f(marker_ms));
             if (xi < left_margin || xi > w - right_margin) continue;
-            const QColor marker_color = marker.loop
-                ? QColor(QStringLiteral("#A1A1AA"))
-                : QColor(QStringLiteral("#D4D4D8"));
-            painter.setPen(QPen(marker_color, 1.0, Qt::DashLine));
+            const bool is_active = !clean_presentation_ && !marker.loop &&
+                (static_cast<int>(mi) == selected_marker_ ||
+                 static_cast<int>(mi) == hovered_marker_ ||
+                 static_cast<int>(mi) == dragging_marker_);
+            const QColor marker_color = is_active
+                ? QColor(QStringLiteral("#FBBF24"))
+                : (marker.loop ? QColor(QStringLiteral("#A1A1AA")) : QColor(QStringLiteral("#D4D4D8")));
+            painter.setPen(QPen(marker_color, is_active ? 1.5 : 1.0, Qt::DashLine));
             painter.drawLine(xi, ruler_height, xi, h - 1);
-            painter.fillRect(QRect(xi - 2, ruler_height - 6, 5, 5), marker_color);
+            if (clean_presentation_ || marker.loop) {
+                painter.fillRect(QRect(xi - 2, ruler_height - 6, 5, 5), marker_color);
+            } else {
+                // Grabbable top handle straddling the bottom of the ruler (like NLE cut/marker tabs)
+                painter.setRenderHint(QPainter::Antialiasing, true);
+                QPolygonF handle;
+                handle << QPointF(xi - 5.0, ruler_height - 12.0)
+                       << QPointF(xi + 5.0, ruler_height - 12.0)
+                       << QPointF(xi + 5.0, ruler_height - 4.5)
+                       << QPointF(xi, ruler_height + 1.5)
+                       << QPointF(xi - 5.0, ruler_height - 4.5);
+                painter.setPen(QPen(QColor(QStringLiteral("#121215")), 1.0));
+                painter.setBrush(marker_color);
+                painter.drawPolygon(handle);
+                painter.setRenderHint(QPainter::Antialiasing, false);
+            }
+        }
+
+        // Magnetic snap guide line
+        if (!clean_presentation_ && active_snap_ms_ >= visible_start_ms && active_snap_ms_ <= visible_end_ms) {
+            const int sx = qRound(x_for_ms_f(active_snap_ms_));
+            if (sx >= left_margin && sx <= w - right_margin) {
+                painter.setPen(QPen(QColor(QStringLiteral("#38BDF8")), 1.5, Qt::SolidLine));
+                painter.drawLine(sx, ruler_height, sx, h - 1);
+            }
+        }
+
+        // Rubber-band marquee selection box
+        if (!clean_presentation_ && rubber_band_active_) {
+            const QRect box = QRect(rubber_band_origin_, rubber_band_current_).normalized()
+                .intersected(QRect(left_margin, ruler_height, plot_width, h - ruler_height));
+            if (!box.isEmpty()) {
+                painter.fillRect(box, QColor(96, 165, 250, 36));
+                painter.setPen(QPen(QColor(QStringLiteral("#60A5FA")), 1.0));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawRect(box.adjusted(0, 0, -1, -1));
+            }
         }
     }
 
@@ -1515,6 +1757,28 @@ std::pair<int, int> RhythmTimelineWidget::edgeAtPosition(int x, int y) const {
     return {best_line, best_sign};
 }
 
+int RhythmTimelineWidget::shotMarkerAtPosition(int x, int y, bool top_handle_only) const {
+    if (!document_ || clean_presentation_ || x < left_margin || x > width() - right_margin) return -1;
+    if (top_handle_only) {
+        if (y < ruler_height - 16 || y > ruler_height + 8) return -1;
+    } else {
+        if (y < ruler_height - 16 || y >= height()) return -1;
+    }
+    const int radius = top_handle_only ? 9 : 6;
+    int best_idx = -1;
+    int best_dist = radius + 1;
+    for (int i = 0; i < static_cast<int>(cached_markers_.size()); ++i) {
+        if (cached_markers_[static_cast<std::size_t>(i)].loop) continue;
+        const int mx = xForPosition(cached_markers_[static_cast<std::size_t>(i)].position_ms);
+        const int dist = std::abs(x - mx);
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
 void RhythmTimelineWidget::mousePressEvent(QMouseEvent* event) {
     if (event->button() != Qt::LeftButton || width() <= left_margin + right_margin) return;
     setFocus(Qt::MouseFocusReason);
@@ -1547,6 +1811,25 @@ void RhythmTimelineWidget::mousePressEvent(QMouseEvent* event) {
         finishInlineEdit(true);
     }
 
+    // 1. Grabbing a shot marker by its top handle (straddling the bottom of the ruler)
+    const int hit_top_marker = shotMarkerAtPosition(clicked_x, y, true);
+    if (hit_top_marker >= 0 && marker_move_handler_) {
+        selected_marker_ = hit_top_marker;
+        selected_line_ = -1;
+        selected_cue_ = -1;
+        selected_edge_line_ = -1;
+        selected_edge_sign_ = -1;
+        dragging_marker_ = hit_top_marker;
+        marker_drag_start_x_ = clicked_x;
+        marker_drag_start_ms_ = cached_markers_[static_cast<std::size_t>(hit_top_marker)].position_ms;
+        if (selection_handler_) selection_handler_(-1, selected_track_);
+        if (resize_transaction_handler_) resize_transaction_handler_(true);
+        setCursor(Qt::SizeHorCursor);
+        update();
+        event->accept();
+        return;
+    }
+
     if (playhead_handler_ &&
         ((y >= 0 && y < ruler_height && clicked_x >= left_margin) ||
          (y >= ruler_height - 12 && y <= ruler_height + 10 && std::abs(clicked_x - cursor_x) <= 12))) {
@@ -1574,8 +1857,10 @@ void RhythmTimelineWidget::mousePressEvent(QMouseEvent* event) {
     if (clicked_x < left_margin) {
         selected_line_ = -1;
         selected_cue_ = -1;
+        extra_selected_lines_.clear();
         selected_edge_line_ = -1;
         selected_edge_sign_ = -1;
+        selected_marker_ = -1;
         update();
         if (selection_handler_) selection_handler_(selected_line_, selected_track_);
         event->accept();
@@ -1583,14 +1868,131 @@ void RhythmTimelineWidget::mousePressEvent(QMouseEvent* event) {
     }
 
     const int prev_selected_line = selected_line_;
+    const int prev_selected_cue = selected_cue_;
     const auto edge = edgeAtPosition(clicked_x, y);
     const auto cue = cueAtPosition(clicked_x, y);
-    selected_line_ = edge.first >= 0 ? edge.first : (cue.first >= 0 ? cue.first : lineAtPosition(clicked_x, y));
-    selected_cue_ = cue.first == selected_line_ ? cue.second : -1;
-    selected_edge_line_ = edge.first;
-    selected_edge_sign_ = edge.second;
+    const int fallback_line = lineAtPosition(clicked_x, y);
+    const int hit_line = edge.first >= 0 ? edge.first : (cue.first >= 0 ? cue.first : fallback_line);
+
+    // Multi-selection on timeline via Cmd/Ctrl+Click or Shift+Click!
+    if (hit_line >= 0 && edge.first < 0 &&
+        (event->modifiers().testFlag(Qt::ControlModifier) || event->modifiers().testFlag(Qt::ShiftModifier))) {
+        selected_marker_ = -1;
+        selected_edge_line_ = -1;
+        selected_edge_sign_ = -1;
+        if (event->modifiers().testFlag(Qt::ShiftModifier) && selected_line_ >= 0) {
+            extra_selected_lines_.clear();
+            const int lo = std::min(selected_line_, hit_line);
+            const int hi = std::max(selected_line_, hit_line);
+            for (int li = lo; li <= hi; ++li) {
+                if (li != hit_line) extra_selected_lines_.push_back(li);
+            }
+            selected_line_ = hit_line;
+            selected_cue_ = -1;
+        } else {
+            if (selected_line_ >= 0 && selected_line_ != hit_line &&
+                std::find(extra_selected_lines_.begin(), extra_selected_lines_.end(), selected_line_) == extra_selected_lines_.end()) {
+                extra_selected_lines_.push_back(selected_line_);
+            }
+            auto existing = std::find(extra_selected_lines_.begin(), extra_selected_lines_.end(), hit_line);
+            if (existing != extra_selected_lines_.end()) {
+                extra_selected_lines_.erase(existing);
+                selected_line_ = extra_selected_lines_.empty() ? -1 : extra_selected_lines_.back();
+                if (!extra_selected_lines_.empty()) extra_selected_lines_.pop_back();
+            } else if (selected_line_ == hit_line) {
+                selected_line_ = extra_selected_lines_.empty() ? -1 : extra_selected_lines_.back();
+                if (!extra_selected_lines_.empty()) extra_selected_lines_.pop_back();
+            } else {
+                selected_line_ = hit_line;
+            }
+            selected_cue_ = -1;
+        }
+        update();
+        if (selection_handler_) selection_handler_(selected_line_, selected_track_);
+        event->accept();
+        return;
+    }
+
+    // If clicking directly on a shot marker's vertical line (outside any cue/edge), select & drag the shot marker!
+    if (edge.first < 0 && cue.first < 0 && fallback_line < 0) {
+        const int hit_line_marker = shotMarkerAtPosition(clicked_x, y, false);
+        if (hit_line_marker >= 0) {
+            selected_marker_ = hit_line_marker;
+            selected_line_ = -1;
+            selected_cue_ = -1;
+            extra_selected_lines_.clear();
+            selected_edge_line_ = -1;
+            selected_edge_sign_ = -1;
+            if (marker_move_handler_) {
+                dragging_marker_ = hit_line_marker;
+                marker_drag_start_x_ = clicked_x;
+                marker_drag_start_ms_ = cached_markers_[static_cast<std::size_t>(hit_line_marker)].position_ms;
+                if (resize_transaction_handler_) resize_transaction_handler_(true);
+                setCursor(Qt::SizeHorCursor);
+            }
+            update();
+            if (selection_handler_) selection_handler_(-1, selected_track_);
+            event->accept();
+            return;
+        }
+    }
+
+    // If clicking empty lane space (no edge, no cue, no shot marker), start rubber-band marquee selection!
+    if (edge.first < 0 && cue.first < 0 && fallback_line < 0) {
+        selected_marker_ = -1;
+        selected_edge_line_ = -1;
+        selected_edge_sign_ = -1;
+        const bool additive = event->modifiers().testFlag(Qt::ShiftModifier) ||
+                              event->modifiers().testFlag(Qt::ControlModifier);
+        rubber_band_active_ = true;
+        rubber_band_additive_ = additive;
+        rubber_band_origin_ = event->position().toPoint();
+        rubber_band_current_ = rubber_band_origin_;
+        rubber_band_base_selection_ = additive ? allSelectedLines() : std::vector<int>{};
+        if (!additive) {
+            selected_line_ = -1;
+            selected_cue_ = -1;
+            extra_selected_lines_.clear();
+            if (selection_handler_) selection_handler_(-1, selected_track_);
+        }
+        update();
+        event->accept();
+        return;
+    }
+
+    const bool clicked_inside_existing_group =
+        edge.first < 0 &&
+        !extra_selected_lines_.empty() &&
+        (hit_line == selected_line_ ||
+         std::find(extra_selected_lines_.begin(), extra_selected_lines_.end(), hit_line) != extra_selected_lines_.end());
+
+    if (clicked_inside_existing_group) {
+        // Keep the multi-selection intact on press so the user can drag the whole group across tracks or time!
+        pending_group_click_narrow_ = true;
+        selected_marker_ = -1;
+        selected_line_ = hit_line;
+        extra_selected_lines_.erase(
+            std::remove(extra_selected_lines_.begin(), extra_selected_lines_.end(), hit_line),
+            extra_selected_lines_.end());
+        if (prev_selected_line >= 0 && prev_selected_line != hit_line &&
+            std::find(extra_selected_lines_.begin(), extra_selected_lines_.end(), prev_selected_line) == extra_selected_lines_.end()) {
+            extra_selected_lines_.push_back(prev_selected_line);
+        }
+        selected_cue_ = -1;
+        selected_edge_line_ = -1;
+        selected_edge_sign_ = -1;
+    } else {
+        pending_group_click_narrow_ = false;
+        extra_selected_lines_.clear();
+        selected_marker_ = -1;
+        selected_line_ = hit_line;
+        selected_cue_ = cue.first == selected_line_ ? cue.second : -1;
+        selected_edge_line_ = edge.first;
+        selected_edge_sign_ = edge.second;
+    }
 
     if (edge.first >= 0 && resize_handler_) {
+        cue_drag_armed_ = false;
         resizing_line_ = edge.first;
         resizing_sign_ = edge.second;
         resize_start_x_ = clicked_x;
@@ -1598,10 +2000,22 @@ void RhythmTimelineWidget::mousePressEvent(QMouseEvent* event) {
             .lipsyncs[static_cast<std::size_t>(edge.second)].timecode);
         if (resize_transaction_handler_) resize_transaction_handler_(true);
         setCursor(Qt::SizeHorCursor);
-    } else if (selected_line_ >= 0 && selected_line_ == prev_selected_line && !clean_presentation_) {
-        pending_click_edit_line_ = selected_line_;
-        pending_click_edit_cue_ = selected_cue_;
-        pending_click_pos_ = event->position().toPoint();
+    } else if (selected_line_ >= 0 && !clean_presentation_) {
+        cue_drag_armed_ = (move_lines_handler_ != nullptr);
+        cue_drag_started_ = false;
+        cue_drag_press_pos_ = event->position().toPoint();
+        cue_drag_origin_track_ = track;
+        cue_drag_last_track_ = track;
+        cue_drag_anchor_start_ms_ = cached_lines_[static_cast<std::size_t>(selected_line_)].min_ms;
+        cue_drag_applied_ms_ = 0;
+
+        if (!clicked_inside_existing_group &&
+            selected_line_ == prev_selected_line &&
+            selected_cue_ == prev_selected_cue) {
+            pending_click_edit_line_ = selected_line_;
+            pending_click_edit_cue_ = selected_cue_;
+            pending_click_pos_ = event->position().toPoint();
+        }
     }
 
     update();
@@ -1672,6 +2086,123 @@ void RhythmTimelineWidget::mouseMoveEvent(QMouseEvent* event) {
         pending_click_edit_line_ = -1;
     }
 
+    if (rubber_band_active_ && document_) {
+        rubber_band_current_ = event->position().toPoint();
+        const QRect box = QRect(rubber_band_origin_, rubber_band_current_).normalized();
+        const int lane_height = std::max(1, (height() - ruler_height) / 4);
+
+        std::vector<int> hits = rubber_band_base_selection_;
+        for (int li = 0; li < static_cast<int>(cached_lines_.size()); ++li) {
+            const auto& ln = cached_lines_[static_cast<std::size_t>(li)];
+            if (ln.track < 0 || ln.track > 3 || ln.signs.empty()) continue;
+            const int ly = ruler_height + ln.track * lane_height + 4;
+            const int lh = std::max(22, lane_height - 8);
+            const int lx1 = xForPosition(ln.min_ms);
+            const int lx2 = std::max(lx1 + 8, xForPosition(ln.max_ms));
+            if (box.intersects(QRect(lx1, ly, lx2 - lx1, lh))) {
+                hits.push_back(li);
+            }
+        }
+        std::sort(hits.begin(), hits.end());
+        hits.erase(std::unique(hits.begin(), hits.end()), hits.end());
+        if (hits.empty()) {
+            selected_line_ = -1;
+            extra_selected_lines_.clear();
+        } else {
+            selected_line_ = hits.back();
+            hits.pop_back();
+            extra_selected_lines_ = std::move(hits);
+        }
+        selected_cue_ = -1;
+        update();
+        event->accept();
+        return;
+    }
+
+    if (cue_drag_armed_ && document_ && move_lines_handler_ && selected_line_ >= 0) {
+        const QPoint cur_pos = event->position().toPoint();
+        const int dx = cur_pos.x() - cue_drag_press_pos_.x();
+        const int dy = cur_pos.y() - cue_drag_press_pos_.y();
+        const int lane_height = std::max(1, (height() - ruler_height) / 4);
+        const int hovered_track = std::clamp((cur_pos.y() - ruler_height) / lane_height, 0, 3);
+
+        if (!cue_drag_started_ && (hovered_track != cue_drag_origin_track_ || std::abs(dx) >= 12 || std::abs(dy) >= 10)) {
+            cue_drag_started_ = true;
+            pending_click_edit_line_ = -1;
+            pending_group_click_narrow_ = false;
+            if (resize_transaction_handler_) resize_transaction_handler_(true);
+            setCursor(Qt::ClosedHandCursor);
+        }
+
+        if (cue_drag_started_) {
+            const int plot_width = std::max(1, width() - left_margin - right_margin);
+            const bool bypass_snap = event->modifiers().testFlag(Qt::ShiftModifier);
+
+            // Dead-zone protection: if primarily dragging vertically across lanes, keep exact timecodes locked (dx=0)!
+            qint64 desired_total_ms = 0;
+            if (std::abs(dx) >= 14 && (hovered_track == cue_drag_origin_track_ || std::abs(dx) > std::abs(dy))) {
+                const qint64 raw_anchor_ms = cue_drag_anchor_start_ms_ + qRound64(
+                    static_cast<double>(dx) * visible_duration_ms_ / plot_width);
+                qint64 snap_guide = -1;
+                const qint64 snapped_anchor_ms = snapPositionMs(raw_anchor_ms, selected_line_, bypass_snap, &snap_guide);
+                active_snap_ms_ = snap_guide;
+                desired_total_ms = snapped_anchor_ms - cue_drag_anchor_start_ms_;
+            } else {
+                active_snap_ms_ = -1;
+            }
+
+            const qint64 step_ms = desired_total_ms - cue_drag_applied_ms_;
+            const int track_delta = hovered_track - cue_drag_last_track_;
+            const qint64 frame_ms = std::max<qint64>(1, qRound64(1000.0 / timecode_fps_));
+
+            if (track_delta != 0 || std::abs(step_ms) >= frame_ms) {
+                const std::vector<int> group = allSelectedLines();
+                // Check if all selected cues share one track; if user drags to a lane, move all selected to hovered_track!
+                bool all_same_track = true;
+                int first_tr = -1;
+                for (int li : group) {
+                    if (li < 0 || li >= static_cast<int>(cached_lines_.size())) continue;
+                    const int tr = cached_lines_[static_cast<std::size_t>(li)].track;
+                    if (first_tr < 0) first_tr = tr;
+                    else if (first_tr != tr) all_same_track = false;
+                }
+                const int explicit_track = all_same_track ? hovered_track : -1;
+                const std::vector<int> new_indices = move_lines_handler_(
+                    group, step_ms, track_delta, explicit_track);
+                cue_drag_applied_ms_ += step_ms;
+                cue_drag_last_track_ = hovered_track;
+                selected_track_ = hovered_track;
+                if (!new_indices.empty()) {
+                    selected_line_ = new_indices.back();
+                    extra_selected_lines_.assign(new_indices.begin(), new_indices.end() - 1);
+                }
+            }
+            event->accept();
+            return;
+        }
+    }
+
+    if (dragging_marker_ >= 0 && document_ && marker_move_handler_) {
+        const int plot_width = std::max(1, width() - left_margin - right_margin);
+        const int pointer_x = std::clamp(static_cast<int>(event->position().x()), left_margin, width() - right_margin);
+        const int delta_x = pointer_x - marker_drag_start_x_;
+        if (std::abs(delta_x) >= 1) {
+            const qint64 raw_ms = std::max<qint64>(
+                0, marker_drag_start_ms_ + qRound64(static_cast<double>(delta_x) * visible_duration_ms_ / plot_width));
+            qint64 snap_guide = -1;
+            const qint64 target_ms = snapPositionMs(raw_ms, -1, event->modifiers().testFlag(Qt::ShiftModifier), &snap_guide);
+            active_snap_ms_ = snap_guide;
+            const int updated_idx = marker_move_handler_(dragging_marker_, target_ms);
+            if (updated_idx >= 0) {
+                dragging_marker_ = updated_idx;
+                selected_marker_ = updated_idx;
+                hovered_marker_ = updated_idx;
+            }
+        }
+        event->accept();
+        return;
+    }
+
     if (scrubbing_playhead_ && playhead_handler_) {
         const int plot_width = std::max(1, width() - left_margin - right_margin);
         const int pointer_x = std::clamp(static_cast<int>(event->position().x()), left_margin, width() - right_margin);
@@ -1693,6 +2224,9 @@ void RhythmTimelineWidget::mouseMoveEvent(QMouseEvent* event) {
             qint64 target = resize_start_position_ms_ + qRound64(
                 static_cast<double>(delta_x) * visible_duration_ms_ /
                 std::max(1, width() - left_margin - right_margin));
+            qint64 snap_guide = -1;
+            target = snapPositionMs(target, resizing_line_, event->modifiers().testFlag(Qt::ShiftModifier), &snap_guide);
+            active_snap_ms_ = snap_guide;
             const qint64 min_span = std::max<qint64>(1, qRound64(1000.0 / timecode_fps_));
             qint64 lower = std::numeric_limits<qint64>::min();
             qint64 upper = std::numeric_limits<qint64>::max();
@@ -1718,26 +2252,31 @@ void RhythmTimelineWidget::mouseMoveEvent(QMouseEvent* event) {
     const int y = static_cast<int>(event->position().y());
     const int plot_width = std::max(1, width() - left_margin - right_margin);
     const int cursor_x = left_margin + static_cast<int>(std::lround(plot_width * cursor_fraction));
-    const bool near_playhead = playhead_handler_ && y >= ruler_height - 12 &&
+    const int top_marker = shotMarkerAtPosition(x, y, true);
+    const bool near_playhead = (top_marker < 0) && playhead_handler_ && y >= ruler_height - 12 &&
         y <= ruler_height + 10 && std::abs(x - cursor_x) <= 12;
-    const bool in_ruler = playhead_handler_ && y >= 0 && y < ruler_height && x >= left_margin;
+    const bool in_ruler = (top_marker < 0) && playhead_handler_ && y >= 0 && y < ruler_height && x >= left_margin;
     const auto edge = (document_ && x >= left_margin) ? edgeAtPosition(x, y) : std::pair<int, int>{-1, -1};
     const auto cue = (document_ && x >= left_margin) ? cueAtPosition(x, y) : std::pair<int, int>{-1, -1};
     const int next_hovered_line = edge.first >= 0 ? edge.first
         : (cue.first >= 0 ? cue.first : ((document_ && x >= left_margin) ? lineAtPosition(x, y) : -1));
+    const int next_hovered_marker = top_marker >= 0 ? top_marker
+        : ((edge.first < 0 && cue.first < 0 && next_hovered_line < 0) ? shotMarkerAtPosition(x, y, false) : -1);
 
     if (hovered_playhead_ != near_playhead ||
         hovered_line_ != next_hovered_line ||
         hovered_edge_line_ != edge.first ||
-        hovered_edge_sign_ != edge.second) {
+        hovered_edge_sign_ != edge.second ||
+        hovered_marker_ != next_hovered_marker) {
         hovered_playhead_ = near_playhead;
         hovered_line_ = next_hovered_line;
         hovered_edge_line_ = edge.first;
         hovered_edge_sign_ = edge.second;
+        hovered_marker_ = next_hovered_marker;
         update();
     }
 
-    if (edge.first >= 0 || near_playhead) {
+    if (next_hovered_marker >= 0 || edge.first >= 0 || near_playhead) {
         setCursor(Qt::SizeHorCursor);
     } else if (in_ruler) {
         setCursor(Qt::PointingHandCursor);
@@ -1758,6 +2297,42 @@ void RhythmTimelineWidget::mouseReleaseEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
+    if (event->button() == Qt::LeftButton && rubber_band_active_) {
+        rubber_band_active_ = false;
+        active_snap_ms_ = -1;
+        if (selection_handler_) selection_handler_(selected_line_, selected_track_);
+        update();
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton && cue_drag_armed_) {
+        cue_drag_armed_ = false;
+        if (cue_drag_started_) {
+            cue_drag_started_ = false;
+            active_snap_ms_ = -1;
+            if (resize_transaction_handler_) resize_transaction_handler_(false);
+            if (selection_handler_) selection_handler_(selected_line_, selected_track_);
+            unsetCursor();
+            update();
+            event->accept();
+            return;
+        }
+        if (pending_group_click_narrow_) {
+            pending_group_click_narrow_ = false;
+            extra_selected_lines_.clear();
+            if (selection_handler_) selection_handler_(selected_line_, selected_track_);
+            update();
+        }
+    }
+    if (event->button() == Qt::LeftButton && dragging_marker_ >= 0) {
+        dragging_marker_ = -1;
+        active_snap_ms_ = -1;
+        if (resize_transaction_handler_) resize_transaction_handler_(false);
+        unsetCursor();
+        update();
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton && scrubbing_playhead_) {
         scrubbing_playhead_ = false;
         if (playhead_drag_handler_) playhead_drag_handler_(false);
@@ -1769,8 +2344,10 @@ void RhythmTimelineWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (event->button() == Qt::LeftButton && resizing_line_ >= 0) {
         resizing_line_ = -1;
         resizing_sign_ = -1;
+        active_snap_ms_ = -1;
         if (resize_transaction_handler_) resize_transaction_handler_(false);
         unsetCursor();
+        update();
         event->accept();
         return;
     }
@@ -2036,11 +2613,19 @@ void RhythmTimelineWidget::keyPressEvent(QKeyEvent* event) {
         event->accept();
         return;
     }
-    if ((event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) &&
-        selected_line_ >= 0 && delete_handler_) {
-        delete_handler_(selected_line_);
-        event->accept();
-        return;
+    if (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace) {
+        if (selected_marker_ >= 0 && marker_delete_handler_) {
+            const int target = selected_marker_;
+            selected_marker_ = -1;
+            marker_delete_handler_(target);
+            event->accept();
+            return;
+        }
+        if (selected_line_ >= 0 && delete_handler_) {
+            delete_handler_(selected_line_);
+            event->accept();
+            return;
+        }
     }
     if (event->key() == Qt::Key_Plus ||
         (event->key() == Qt::Key_Equal && (event->modifiers() == Qt::NoModifier || event->modifiers().testFlag(Qt::ShiftModifier)))) {
@@ -2062,6 +2647,80 @@ void RhythmTimelineWidget::keyPressEvent(QKeyEvent* event) {
         } else if (insert_at_handler_) {
             insert_at_handler_(selected_track_, playhead_ms_);
         }
+        event->accept();
+        return;
+    }
+    if (event->matches(QKeySequence::Copy)) {
+        if (selected_line_ >= 0 && copy_handler_) {
+            copy_handler_(false);
+            event->accept();
+            return;
+        }
+    }
+    if (event->matches(QKeySequence::Cut)) {
+        if (selected_line_ >= 0 && cut_handler_) {
+            cut_handler_(false);
+            event->accept();
+            return;
+        }
+    }
+    if (event->matches(QKeySequence::Paste)) {
+        if (paste_at_handler_) {
+            paste_at_handler_(selected_track_, playhead_ms_);
+            event->accept();
+            return;
+        }
+    }
+    if (event->key() == Qt::Key_D && event->modifiers() == Qt::ControlModifier) {
+        if (selected_line_ >= 0 && duplicate_handler_) {
+            duplicate_handler_(false);
+            event->accept();
+            return;
+        }
+    }
+    if (event->matches(QKeySequence::SelectAll)) {
+        selectAllCues();
+        event->accept();
+        return;
+    }
+    if (event->key() == Qt::Key_Escape && (!extra_selected_lines_.empty() || selected_marker_ >= 0)) {
+        extra_selected_lines_.clear();
+        selected_marker_ = -1;
+        if (selection_handler_) selection_handler_(selected_line_, selected_track_);
+        update();
+        event->accept();
+        return;
+    }
+    if (event->modifiers() == Qt::AltModifier &&
+        event->key() >= Qt::Key_1 && event->key() <= Qt::Key_4 &&
+        selected_line_ >= 0 && move_lines_handler_) {
+        const int target_track = event->key() - Qt::Key_1;
+        const auto group = allSelectedLines();
+        const auto updated = move_lines_handler_(group, 0, 0, target_track);
+        selected_track_ = target_track;
+        if (!updated.empty()) {
+            selected_line_ = updated.back();
+            extra_selected_lines_.assign(updated.begin(), updated.end() - 1);
+        }
+        if (selection_handler_) selection_handler_(selected_line_, selected_track_);
+        event->accept();
+        return;
+    }
+    if (event->modifiers() == Qt::NoModifier && selected_line_ >= 0 && trim_to_playhead_handler_) {
+        if (event->key() == Qt::Key_BracketLeft || event->key() == Qt::Key_I) {
+            trim_to_playhead_handler_(true);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_BracketRight || event->key() == Qt::Key_O) {
+            trim_to_playhead_handler_(false);
+            event->accept();
+            return;
+        }
+    }
+    if (event->key() == Qt::Key_J && event->modifiers() == Qt::ControlModifier &&
+        selected_line_ >= 0 && merge_handler_) {
+        merge_handler_();
         event->accept();
         return;
     }
@@ -2144,6 +2803,18 @@ void RhythmTimelineWidget::panTimelineByPixels(int delta) {
 
 void RhythmTimelineWidget::stepTimelineFrame(int direction) {
     if (direction == 0) return;
+    if (selected_marker_ >= 0 && document_ && marker_move_handler_ &&
+        selected_marker_ < static_cast<int>(document_->markers().size())) {
+        const auto& marker = document_->markers()[static_cast<std::size_t>(selected_marker_)];
+        if (marker.kind == "shot") {
+            const auto current_frame = marker.timecode.to_frames(timecode_fps_);
+            const auto target_tc = Timecode::from_frames(
+                std::max<std::int64_t>(0, current_frame + direction), timecode_fps_);
+            const int next_idx = marker_move_handler_(selected_marker_, positionForTimecode(target_tc));
+            if (next_idx >= 0) selected_marker_ = next_idx;
+            return;
+        }
+    }
     if (selected_edge_line_ >= 0 && selected_edge_line_ == selected_line_ && document_ && resize_handler_ &&
         selected_edge_line_ < static_cast<int>(document_->lines().size())) {
         const auto& line = document_->lines()[static_cast<std::size_t>(selected_edge_line_)];
@@ -2182,40 +2853,222 @@ void RhythmTimelineWidget::contextMenuEvent(QContextMenuEvent* event) {
     const int x = event->pos().x();
     const int y = event->pos().y();
     const int lane_height = std::max(1, (height() - ruler_height) / 4);
-    if (y >= ruler_height && y < height()) {
+
+    // Check if right-clicking a shot marker handle on the ruler or a shot marker line
+    int clicked_marker = shotMarkerAtPosition(x, y, true);
+    if (clicked_marker < 0 && y >= ruler_height && y < height()) {
         selected_track_ = std::clamp((y - ruler_height) / lane_height, 0, 3);
         const auto cue = x >= left_margin ? cueAtPosition(x, y) : std::pair<int, int>{-1, -1};
-        selected_line_ = cue.first >= 0 ? cue.first : (x >= left_margin ? lineAtPosition(x, y) : -1);
-        selected_cue_ = cue.first == selected_line_ ? cue.second : -1;
+        const int line_hit = cue.first >= 0 ? cue.first : (x >= left_margin ? lineAtPosition(x, y) : -1);
+        if (line_hit < 0) {
+            clicked_marker = shotMarkerAtPosition(x, y, false);
+        }
+        if (clicked_marker >= 0) {
+            selected_marker_ = clicked_marker;
+            selected_line_ = -1;
+            selected_cue_ = -1;
+            extra_selected_lines_.clear();
+        } else {
+            selected_marker_ = -1;
+            const bool already_in_multi = (line_hit == selected_line_) ||
+                std::find(extra_selected_lines_.begin(), extra_selected_lines_.end(), line_hit) != extra_selected_lines_.end();
+            if (!already_in_multi) {
+                extra_selected_lines_.clear();
+                selected_line_ = line_hit;
+                selected_cue_ = cue.first == selected_line_ ? cue.second : -1;
+            } else if (extra_selected_lines_.empty()) {
+                selected_line_ = line_hit;
+                selected_cue_ = cue.first == selected_line_ ? cue.second : -1;
+            }
+        }
         selected_edge_line_ = -1;
         selected_edge_sign_ = -1;
         if (selection_handler_) selection_handler_(selected_line_, selected_track_);
+        update();
+    } else if (clicked_marker >= 0) {
+        selected_marker_ = clicked_marker;
+        selected_line_ = -1;
+        selected_cue_ = -1;
+        if (selection_handler_) selection_handler_(-1, selected_track_);
+        update();
     }
+
     QMenu menu(this);
-    if (selected_line_ >= 0) {
-        auto* edit = menu.addAction(QStringLiteral("Modifier le texte sur la bande"));
-        connect(edit, &QAction::triggered, this, [this] {
-            last_edit_click_x_ = -1;
-            last_edit_click_y_ = -1;
-            if (edit_handler_) edit_handler_(selected_line_, selected_cue_);
-            else beginInlineEdit(selected_line_, selected_cue_);
-        });
-        if (split_handler_) {
-            auto* split = menu.addAction(QStringLiteral("Scinder la réplique…"));
+    if (clicked_marker >= 0) {
+        const qint64 marker_ms = cached_markers_[static_cast<std::size_t>(clicked_marker)].position_ms;
+        if (playhead_handler_) {
+            auto* jump = menu.addAction(QStringLiteral("Placer le curseur sur ce changement de plan"));
+            connect(jump, &QAction::triggered, this, [this, marker_ms] { playhead_handler_(std::max<qint64>(0, marker_ms)); });
+        }
+        if (marker_delete_handler_) {
+            menu.addSeparator();
+            auto* del_shot = menu.addAction(QStringLiteral("Supprimer ce changement de plan"));
+            connect(del_shot, &QAction::triggered, this, [this, clicked_marker] {
+                selected_marker_ = -1;
+                marker_delete_handler_(clicked_marker);
+            });
+        }
+        if (clear_all_shots_handler_) {
+            auto* clear_all = menu.addAction(QStringLiteral("Supprimer tous les changements de plan"));
+            connect(clear_all, &QAction::triggered, this, [this] {
+                selected_marker_ = -1;
+                clear_all_shots_handler_();
+            });
+        }
+    } else if (selected_line_ >= 0) {
+        const bool multi_lines = !extra_selected_lines_.empty();
+        const bool is_sub_seg = !multi_lines && selectedLineCueCount() > 1 && selected_cue_ >= 0;
+        const int clicked_track = selected_track_;
+        const qint64 clicked_ms = std::max<qint64>(0, positionForX(x));
+
+        if (!multi_lines) {
+            auto* edit = menu.addAction(is_sub_seg
+                ? QStringLiteral("Modifier ce morceau sur la bande")
+                : QStringLiteral("Modifier le texte sur la bande"));
+            connect(edit, &QAction::triggered, this, [this] {
+                last_edit_click_x_ = -1;
+                last_edit_click_y_ = -1;
+                if (edit_handler_) edit_handler_(selected_line_, selected_cue_);
+                else beginInlineEdit(selected_line_, selected_cue_);
+            });
+        }
+
+        if (copy_handler_) {
+            menu.addSeparator();
+            if (is_sub_seg) {
+                auto* copy_seg = menu.addAction(QStringLiteral("Copier ce morceau de réplique (%1)")
+                    .arg(QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText)));
+                connect(copy_seg, &QAction::triggered, this, [this] { copy_handler_(false); });
+
+                auto* copy_full = menu.addAction(QStringLiteral("Copier la réplique entière"));
+                connect(copy_full, &QAction::triggered, this, [this] { copy_handler_(true); });
+            } else {
+                const QString copy_lbl = multi_lines
+                    ? QStringLiteral("Copier les %1 répliques (%2)")
+                          .arg(static_cast<int>(extra_selected_lines_.size()) + 1)
+                          .arg(QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText))
+                    : QStringLiteral("Copier la réplique (%1)")
+                          .arg(QKeySequence(QKeySequence::Copy).toString(QKeySequence::NativeText));
+                auto* copy_act = menu.addAction(copy_lbl);
+                connect(copy_act, &QAction::triggered, this, [this] { copy_handler_(false); });
+            }
+        }
+        if (cut_handler_) {
+            const QString cut_lbl = is_sub_seg
+                ? QStringLiteral("Couper ce morceau de réplique (%1)")
+                      .arg(QKeySequence(QKeySequence::Cut).toString(QKeySequence::NativeText))
+                : (multi_lines
+                    ? QStringLiteral("Couper les répliques sélectionnées (%1)")
+                          .arg(QKeySequence(QKeySequence::Cut).toString(QKeySequence::NativeText))
+                    : QStringLiteral("Couper la réplique (%1)")
+                          .arg(QKeySequence(QKeySequence::Cut).toString(QKeySequence::NativeText)));
+            auto* cut_act = menu.addAction(cut_lbl);
+            connect(cut_act, &QAction::triggered, this, [this] { cut_handler_(false); });
+        }
+        if (duplicate_handler_) {
+            auto* dup_act = menu.addAction(is_sub_seg
+                ? QStringLiteral("Dupliquer ce morceau (%1)")
+                      .arg(QKeySequence(Qt::CTRL | Qt::Key_D).toString(QKeySequence::NativeText))
+                : QStringLiteral("Dupliquer (%1)")
+                      .arg(QKeySequence(Qt::CTRL | Qt::Key_D).toString(QKeySequence::NativeText)));
+            connect(dup_act, &QAction::triggered, this, [this] { duplicate_handler_(false); });
+        }
+        if (paste_at_handler_ && (!can_paste_handler_ || can_paste_handler_())) {
+            auto* paste_act = menu.addAction(QStringLiteral("Coller ici (%1)")
+                .arg(QKeySequence(QKeySequence::Paste).toString(QKeySequence::NativeText)));
+            connect(paste_act, &QAction::triggered, this, [this, clicked_track, clicked_ms] {
+                paste_at_handler_(clicked_track, clicked_ms);
+            });
+        }
+
+        if (!multi_lines && split_handler_) {
+            menu.addSeparator();
+            auto* split = menu.addAction(QStringLiteral("Scinder la réplique… (%1)")
+                .arg(QKeySequence(Qt::CTRL | Qt::Key_K).toString(QKeySequence::NativeText)));
             connect(split, &QAction::triggered, this, [this] { split_handler_(selected_line_); });
         }
-        if (delete_handler_) {
+        if ((multi_lines || selectedLineCueCount() > 1) && merge_handler_) {
+            if (multi_lines) menu.addSeparator();
+            auto* merge_act = menu.addAction(multi_lines
+                ? QStringLiteral("Fusionner les répliques sélectionnées (%1)")
+                      .arg(QKeySequence(Qt::CTRL | Qt::Key_J).toString(QKeySequence::NativeText))
+                : QStringLiteral("Réunifier les morceaux de cette réplique (%1)")
+                      .arg(QKeySequence(Qt::CTRL | Qt::Key_J).toString(QKeySequence::NativeText)));
+            connect(merge_act, &QAction::triggered, this, [this] { merge_handler_(); });
+        }
+        if (!multi_lines && trim_to_playhead_handler_) {
+            auto* trim_in = menu.addAction(QStringLiteral("Caler l’entrée sur le curseur (I)"));
+            auto* trim_out = menu.addAction(QStringLiteral("Caler la sortie sur le curseur (O)"));
+            connect(trim_in, &QAction::triggered, this, [this] { trim_to_playhead_handler_(true); });
+            connect(trim_out, &QAction::triggered, this, [this] { trim_to_playhead_handler_(false); });
+        }
+
+        // Batch Track Move submenu ("Passer la sélection sur n'importe quelle ligne")
+        if (move_lines_handler_) {
             menu.addSeparator();
-            auto* remove = menu.addAction(QStringLiteral("Supprimer la réplique"));
+            auto* track_menu = menu.addMenu(multi_lines
+                ? QStringLiteral("Déplacer le groupe vers la piste")
+                : QStringLiteral("Déplacer vers la piste"));
+            for (int t = 0; t < 4; ++t) {
+                auto* t_act = track_menu->addAction(QStringLiteral("Piste %1 (Alt+%1)").arg(t + 1));
+                connect(t_act, &QAction::triggered, this, [this, t] {
+                    const auto group = allSelectedLines();
+                    const auto updated = move_lines_handler_(group, 0, 0, t);
+                    selected_track_ = t;
+                    if (!updated.empty()) {
+                        selected_line_ = updated.back();
+                        extra_selected_lines_.assign(updated.begin(), updated.end() - 1);
+                    }
+                    if (selection_handler_) selection_handler_(selected_line_, selected_track_);
+                });
+            }
+        }
+
+        // Batch Role Assignment submenu
+        if (assign_role_handler_ && document_ && !document_->roles().empty()) {
+            auto* role_menu = menu.addMenu(multi_lines
+                ? QStringLiteral("Changer le personnage du groupe")
+                : QStringLiteral("Changer le personnage"));
+            for (const auto& r : document_->roles()) {
+                const QString r_label = QString::fromUtf8(r.name.data(), static_cast<qsizetype>(r.name.size()));
+                const std::string r_id = r.id;
+                auto* r_act = role_menu->addAction(r_label);
+                connect(r_act, &QAction::triggered, this, [this, r_id] { assign_role_handler_(r_id); });
+            }
+        }
+        menu.addSeparator();
+        if (is_sub_seg && delete_segment_handler_) {
+            const auto seg_range = selectedCueSegmentRange();
+            const int target_line = selected_line_;
+            auto* del_seg = menu.addAction(QStringLiteral("Supprimer uniquement ce morceau"));
+            connect(del_seg, &QAction::triggered, this, [this, target_line, seg_range] {
+                delete_segment_handler_(target_line, seg_range.first, seg_range.second);
+            });
+        }
+        if (delete_handler_) {
+            auto* remove = menu.addAction(multi_lines
+                ? QStringLiteral("Supprimer les répliques sélectionnées")
+                : (is_sub_seg ? QStringLiteral("Supprimer la réplique entière")
+                              : QStringLiteral("Supprimer la réplique")));
             connect(remove, &QAction::triggered, this, [this] { delete_handler_(selected_line_); });
         }
-    } else if (y >= ruler_height && y < height() && x >= left_margin && insert_at_handler_) {
-        auto* insert = menu.addAction(QStringLiteral("Ajouter une réplique ici"));
+    } else if (y >= ruler_height && y < height() && x >= left_margin) {
         const int track = selected_track_;
         const qint64 position_ms = std::max<qint64>(0, positionForX(x));
-        connect(insert, &QAction::triggered, this, [this, track, position_ms] {
-            insert_at_handler_(track, position_ms);
-        });
+        if (insert_at_handler_) {
+            auto* insert = menu.addAction(QStringLiteral("Ajouter une réplique ici"));
+            connect(insert, &QAction::triggered, this, [this, track, position_ms] {
+                insert_at_handler_(track, position_ms);
+            });
+        }
+        if (paste_at_handler_ && (!can_paste_handler_ || can_paste_handler_())) {
+            auto* paste_here = menu.addAction(QStringLiteral("Coller ici sur la Piste %1 (%2)")
+                .arg(track + 1)
+                .arg(QKeySequence(QKeySequence::Paste).toString(QKeySequence::NativeText)));
+            connect(paste_here, &QAction::triggered, this, [this, track, position_ms] {
+                paste_at_handler_(track, position_ms);
+            });
+        }
     }
     if (!menu.isEmpty()) menu.exec(event->globalPos());
 }

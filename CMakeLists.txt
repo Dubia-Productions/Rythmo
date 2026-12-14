@@ -26,7 +26,11 @@ if(APPLE AND NOT TARGET WrapOpenGL::WrapOpenGL)
 endif()
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets Network)
 
-add_library(rythmo src/detx.cpp)
+add_library(rythmo
+  src/detx.cpp
+  src/srt.cpp
+  src/shot_detector.cpp
+)
 target_include_directories(rythmo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(rythmo PRIVATE EXPAT::EXPAT)
 target_compile_features(rythmo PUBLIC cxx_std_17)
@@ -37,6 +41,7 @@ target_link_libraries(rythmo-cli PRIVATE rythmo)
 add_executable(rythmo-app
   src/gui_main.cpp
   src/main_window.cpp
+  src/auto_sync_studio.cpp
   src/rhythm_timeline.cpp
   resources/rythmo_fonts.qrc
 )
@@ -55,14 +60,34 @@ target_link_libraries(rythmo-app PRIVATE rythmo Qt6::Widgets Qt6::Multimedia Qt6
 target_compile_definitions(rythmo-app PRIVATE RYTHMO_VERSION="${RYTHMO_VERSION}")
 
 if(WIN32)
-  find_program(RYTHMO_POWERSHELL NAMES pwsh powershell REQUIRED)
   set(RYTHMO_WINDOWS_ICON "${CMAKE_CURRENT_BINARY_DIR}/Rythmo.ico")
-  execute_process(
-    COMMAND "${RYTHMO_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
-            -File "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/create-icon.ps1"
-            -Source "${CMAKE_CURRENT_SOURCE_DIR}/resources/RYTHMO_LOGO_PNG-ROUNDED.png"
-            -Output "${RYTHMO_WINDOWS_ICON}"
-    RESULT_VARIABLE icon_result ERROR_VARIABLE icon_error)
+  if(CMAKE_HOST_WIN32)
+    find_program(RYTHMO_POWERSHELL NAMES pwsh powershell REQUIRED)
+    execute_process(
+      COMMAND "${RYTHMO_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
+              -File "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/create-icon.ps1"
+              -Source "${CMAKE_CURRENT_SOURCE_DIR}/resources/RYTHMO_LOGO_PNG-ROUNDED.png"
+              -Output "${RYTHMO_WINDOWS_ICON}"
+      RESULT_VARIABLE icon_result ERROR_VARIABLE icon_error)
+  else()
+    find_program(RYTHMO_SIPS sips)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(RYTHMO_ICO_PNG "${CMAKE_CURRENT_BINARY_DIR}/Rythmo_256.png")
+    if(RYTHMO_SIPS)
+      execute_process(
+        COMMAND "${RYTHMO_SIPS}" -z 256 256 -s format png
+                "${CMAKE_CURRENT_SOURCE_DIR}/resources/RYTHMO_LOGO_PNG-ROUNDED.png"
+                --out "${RYTHMO_ICO_PNG}"
+        OUTPUT_QUIET ERROR_VARIABLE icon_error RESULT_VARIABLE icon_sips_rc)
+    else()
+      file(COPY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/resources/RYTHMO_LOGO_PNG-ROUNDED.png" "${RYTHMO_ICO_PNG}")
+    endif()
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -c
+        "import struct,sys; p=open(sys.argv[1],'rb').read(); open(sys.argv[2],'wb').write(struct.pack('<HHHBBBBHHII',0,1,1,0,0,0,0,1,32,len(p),22)+p)"
+        "${RYTHMO_ICO_PNG}" "${RYTHMO_WINDOWS_ICON}"
+      RESULT_VARIABLE icon_result ERROR_VARIABLE icon_error)
+  endif()
   if(NOT icon_result EQUAL 0)
     message(FATAL_ERROR "Failed to create the Windows application icon: ${icon_error}")
   endif()

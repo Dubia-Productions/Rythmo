@@ -51,11 +51,21 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
+    enum class AudioMonitorMode {
+        Original = 0,
+        Instrumental = 1,
+        VocalsOnly = 2
+    };
+
     std::unique_ptr<DetxDocument> document_;
     QString document_path_;
     QString video_path_;
     QMediaPlayer* player_{};
     QAudioOutput* audio_output_{};
+    QMediaPlayer* me_stem_player_{};
+    QAudioOutput* me_stem_audio_{};
+    QMediaPlayer* vocals_stem_player_{};
+    QAudioOutput* vocals_stem_audio_{};
     QVideoWidget* video_widget_{};
     QWidget* empty_video_page_{};
     QWidget* video_host_{};
@@ -71,7 +81,13 @@ private:
     QSlider* position_slider_{};
     QSlider* volume_slider_{};
     QPushButton* mute_button_{};
+    QPushButton* audio_mode_button_{};
+    QPushButton* strip_extract_voice_button_{};
     QPushButton* video_source_button_{};
+    AudioMonitorMode audio_monitor_mode_{AudioMonitorMode::Original};
+    bool user_audio_muted_{false};
+    QString me_stem_path_;
+    QString vocals_stem_path_;
     QPushButton* roles_button_{};
     QPushButton* zoom_reset_button_{};
     QPushButton* home_resume_button_{};
@@ -108,6 +124,7 @@ private:
     QSpacerItem* home_brand_spacer_{};
     QPushButton* home_new_btn_{};
     QPushButton* home_open_btn_{};
+    QPushButton* home_autosync_btn_{};
     QPushButton* home_voice_btn_{};
     QLabel* home_recent_heading_{};
     QPushButton* home_view_all_btn_{};
@@ -202,7 +219,33 @@ private:
     void chooseTimelineFont();
     void showEditor();
     void openStudioModule(const QString& module);
-    void openVoiceSeparation();
+    void openVoiceSeparation(bool for_editor_video = false);
+    QString stemsCacheDirForVideo(const QString& source_path) const;
+    void clearSeparatedStems();
+    void discoverStemsForVideo(const QString& source_path);
+    void attachSeparatedStems(const QString& me_path, const QString& vocals_path, bool announce = true);
+    void applyAudioRouting();
+    void setAudioMonitorMode(AudioMonitorMode mode, bool announce = true);
+    void toggleAudioMonitorMode();
+    void syncStemPlayersPosition(qint64 target_ms, bool force = false);
+    void syncStemPlayersTransport();
+    void showAudioStemMenu(const QPoint& global_pos);
+    bool promptLinkExternalInstrumental();
+    void importSrtSubtitles(const QString& initial_srt_path = {});
+    void detectShotChangesDialog();
+    void openAutoSyncStudio();
+    bool canPasteCues() const;
+    void copySelection(bool force_whole_line = false);
+    void cutSelection(bool force_whole_line = false);
+    void pasteClipboardAt(int target_track, qint64 target_position_ms);
+    void pasteClipboard();
+    void duplicateSelection(bool force_whole_line = false);
+    void removeLineSegment(int row, std::size_t first_segment, std::size_t segment_count);
+    std::vector<int> moveLinesSelection(const std::vector<int>& rows, qint64 delta_ms, int track_delta, int explicit_track);
+    void mergeSelectedLines();
+    void assignRoleToSelection(const std::string& role_id);
+    void trimSelectedCueToPlayhead(bool is_entry);
+    void triggerStudioPreRoll();
     void createMenus();
     void openDocument();
     void saveDocument();

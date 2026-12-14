@@ -9,5 +9,6 @@
   </qresource>
   <qresource prefix="/runtime">
     <file alias="cinematic_separation_worker.py">cinematic_separation_worker.py</file>
+    <file alias="auto_sync_worker.py">auto_sync_worker.py</file>
   </qresource>
 </RCC>

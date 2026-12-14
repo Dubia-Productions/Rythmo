@@ -121,6 +121,18 @@ struct Marker {
     XmlNode* element{};
 };
 
+struct SyncSegment {
+    std::string text;
+    Timecode start;
+    Timecode end;
+};
+
+struct SyncLineSpec {
+    std::string role_id;
+    int track{};
+    std::vector<SyncSegment> segments;
+};
+
 class DetxDocument {
 public:
     static DetxDocument load(const std::filesystem::path& path);
@@ -148,9 +160,22 @@ public:
     void set_lipsync_timecode(Lipsync& sign, const Timecode& timecode);
     void split_line_at(Line& line, const Timecode& timecode);
     bool add_shot_marker(const Timecode& timecode);
+    std::size_t add_shot_markers_batch(const std::vector<Timecode>& timecodes, bool clear_existing_shots = false);
+    std::size_t clear_shot_markers();
+    std::size_t set_marker_timecode(std::size_t marker_index, const Timecode& timecode);
+    bool remove_marker(std::size_t marker_index);
     void set_video_reference(const std::string& path);
     void shift_all_timecodes(std::int64_t frame_delta);
     Line& add_line(const std::string& role_id, int track, const Timecode& in, const Timecode& out);
+    std::size_t add_lines_batch(const std::vector<SyncLineSpec>& specs, bool replace_track_lines = false, int target_track = -1);
+    std::size_t remove_track_lines(int track);
+    bool remove_line_segment(std::size_t line_index, std::size_t first_segment, std::size_t segment_count = 1);
+    void set_lines_track(const std::vector<std::size_t>& line_indices, int target_track);
+    std::vector<std::size_t> move_lines(const std::vector<std::size_t>& line_indices,
+                                        std::int64_t frame_delta,
+                                        int track_delta,
+                                        int explicit_target_track = -1);
+    int merge_lines(const std::vector<std::size_t>& line_indices);
     void remove_line(Line& line);
     Role& add_role(const std::string& id, const std::string& name, const std::string& color = "#808080");
     void set_role_name(const std::string& id, const std::string& name);
