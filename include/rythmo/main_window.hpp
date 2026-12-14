@@ -175,6 +175,7 @@ private:
     QString export_output_path_;
     QString export_temp_path_;
     QString export_backdrop_overlay_path_;
+    QString export_watermark_path_;
     QString export_log_tail_;
     QString export_encoder_;
     QString decode_proxy_path_;

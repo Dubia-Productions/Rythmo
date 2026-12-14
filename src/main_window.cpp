@@ -6671,6 +6671,110 @@ void MainWindow::exportVideoWithRhythm() {
         "Ajoute le fond vidéo flouté, le vignettage et les ombres latérales. Désactivez cette option pour un export plus rapide sur fond noir."));
     codec_form->addRow(QStringLiteral("Habillage :"), export_effects);
 
+    auto* export_populated_only = new QCheckBox(
+        QStringLiteral("N’exporter que les pistes contenant du texte (bande pleine hauteur)"), form_card);
+    export_populated_only->setChecked(export_settings.value(QStringLiteral("export/onlyPopulatedTracks"), false).toBool());
+    export_populated_only->setToolTip(QStringLiteral(
+        "Masque les pistes vides dans le rendu tout en conservant exactement la hauteur totale de la bande rythmo."));
+    codec_form->addRow(QStringLiteral("Pistes :"), export_populated_only);
+
+    QString watermark_path = export_settings.value(QStringLiteral("export/watermarkPath")).toString();
+    if (!watermark_path.isEmpty() && !QFileInfo::exists(watermark_path)) watermark_path.clear();
+    int watermark_opacity = std::clamp(export_settings.value(QStringLiteral("export/watermarkOpacity"), 85).toInt(), 5, 100);
+
+    auto* watermark_row_widget = new QWidget(form_card);
+    auto* watermark_row = new QHBoxLayout(watermark_row_widget);
+    watermark_row->setContentsMargins(0, 0, 0, 0);
+    watermark_row->setSpacing(8);
+
+    auto* watermark_preview = new QLabel(watermark_row_widget);
+    watermark_preview->setFixedSize(28, 28);
+    watermark_preview->setAlignment(Qt::AlignCenter);
+    watermark_preview->setStyleSheet(QStringLiteral(
+        "background: #141418; border: 1px solid #2C2C34; border-radius: 4px;"));
+
+    auto* watermark_name = new QLabel(watermark_row_widget);
+    watermark_name->setStyleSheet(QStringLiteral("color: #A1A1AA; font-size: 9pt;"));
+    watermark_name->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+
+    auto* watermark_pick_btn = new QPushButton(QStringLiteral("Choisir…"), watermark_row_widget);
+    watermark_pick_btn->setObjectName(QStringLiteral("ghostButton"));
+    auto* watermark_clear_btn = new QPushButton(QStringLiteral("Retirer"), watermark_row_widget);
+    watermark_clear_btn->setObjectName(QStringLiteral("dangerGhostButton"));
+
+    watermark_row->addWidget(watermark_preview);
+    watermark_row->addWidget(watermark_name, 1);
+    watermark_row->addWidget(watermark_pick_btn);
+    watermark_row->addWidget(watermark_clear_btn);
+    codec_form->addRow(QStringLiteral("Filigrane :"), watermark_row_widget);
+
+    auto* opacity_row_widget = new QWidget(form_card);
+    auto* opacity_row = new QHBoxLayout(opacity_row_widget);
+    opacity_row->setContentsMargins(0, 0, 0, 0);
+    opacity_row->setSpacing(10);
+    auto* watermark_opacity_slider = new QSlider(Qt::Horizontal, opacity_row_widget);
+    watermark_opacity_slider->setRange(5, 100);
+    watermark_opacity_slider->setValue(watermark_opacity);
+    auto* watermark_opacity_label = new QLabel(QStringLiteral("%1 %").arg(watermark_opacity), opacity_row_widget);
+    watermark_opacity_label->setMinimumWidth(42);
+    watermark_opacity_label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    watermark_opacity_label->setStyleSheet(QStringLiteral("color: #D4D4D8; font-size: 9pt; font-weight: 600;"));
+    opacity_row->addWidget(watermark_opacity_slider, 1);
+    opacity_row->addWidget(watermark_opacity_label);
+    codec_form->addRow(QStringLiteral("Opacité filigrane :"), opacity_row_widget);
+
+    const auto refresh_watermark_ui = [&] {
+        const bool has_wm = !watermark_path.isEmpty() && QFileInfo::exists(watermark_path);
+        watermark_clear_btn->setEnabled(has_wm);
+        watermark_opacity_slider->setEnabled(has_wm);
+        watermark_opacity_label->setEnabled(has_wm);
+        if (!has_wm) {
+            watermark_preview->setPixmap(QPixmap{});
+            watermark_name->setText(QStringLiteral("Aucun (carré en bas à droite de la vidéo)"));
+            watermark_name->setToolTip(QString{});
+            return;
+        }
+        watermark_name->setText(QFileInfo(watermark_path).fileName());
+        watermark_name->setToolTip(watermark_path);
+        const QImage thumb = renderSquareCornerWatermark(
+            watermark_path, QSize(320, 320), QSize(320, 320), watermark_opacity);
+        if (!thumb.isNull()) {
+            watermark_preview->setPixmap(QPixmap::fromImage(thumb.scaled(24, 24, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+        } else {
+            watermark_preview->setPixmap(QPixmap{});
+        }
+    };
+    refresh_watermark_ui();
+
+    connect(watermark_pick_btn, &QPushButton::clicked, &codec_dialog, [&] {
+        const QString start_dir = !watermark_path.isEmpty()
+            ? QFileInfo(watermark_path).absolutePath()
+            : QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+        const QString picked = QFileDialog::getOpenFileName(
+            &codec_dialog,
+            QStringLiteral("Choisir un filigrane (carré, en bas à droite de la vidéo)"),
+            start_dir,
+            QStringLiteral("Images (*.png *.jpg *.jpeg *.svg *.webp *.bmp *.gif *.tif *.tiff);;Tous les fichiers (*.*)"));
+        if (picked.isEmpty()) return;
+        const QImage probe = renderSquareCornerWatermark(picked, QSize(320, 320), QSize(320, 320), 100);
+        if (probe.isNull()) {
+            QMessageBox::warning(&codec_dialog, QStringLiteral("Image non prise en charge"),
+                QStringLiteral("Impossible de lire ce fichier image comme filigrane."));
+            return;
+        }
+        watermark_path = picked;
+        refresh_watermark_ui();
+    });
+    connect(watermark_clear_btn, &QPushButton::clicked, &codec_dialog, [&] {
+        watermark_path.clear();
+        refresh_watermark_ui();
+    });
+    connect(watermark_opacity_slider, &QSlider::valueChanged, &codec_dialog, [&](int val) {
+        watermark_opacity = std::clamp(val, 5, 100);
+        watermark_opacity_label->setText(QStringLiteral("%1 %").arg(watermark_opacity));
+        refresh_watermark_ui();
+    });
+
     auto* hardware_info = new QLabel(QStringLiteral("Vérification des encodeurs matériels et logiciels sur cet appareil…"), &codec_dialog);
     hardware_info->setWordWrap(true);
     hardware_info->setStyleSheet(QStringLiteral(
@@ -6784,6 +6888,10 @@ void MainWindow::exportVideoWithRhythm() {
     connect(resolution_combo, qOverload<int>(&QComboBox::currentIndexChanged), &codec_dialog, refresh_encoders);
     QTimer::singleShot(0, &codec_dialog, refresh_encoders);
     if (codec_dialog.exec() != QDialog::Accepted) return;
+    export_settings.setValue(QStringLiteral("export/watermarkPath"), watermark_path);
+    export_settings.setValue(QStringLiteral("export/watermarkOpacity"), watermark_opacity);
+    const bool only_populated_tracks = export_populated_only->isChecked();
+    export_settings.setValue(QStringLiteral("export/onlyPopulatedTracks"), only_populated_tracks);
     const QString encoder = codec_combo->currentData().toString();
     const QString custom_export_audio = audio_track_combo ? audio_track_combo->currentData().toString() : QString{};
     const bool include_export_effects = export_effects->isChecked();
@@ -6847,9 +6955,37 @@ void MainWindow::exportVideoWithRhythm() {
         overlay_file.close();
     }
 
+    export_watermark_path_.clear();
+    QRect watermark_rect;
+    if (!watermark_path.isEmpty() && QFileInfo::exists(watermark_path)) {
+        const QImage wm_img = renderSquareCornerWatermark(
+            watermark_path,
+            QSize(export_frame_width_, export_video_height_),
+            QSize(source_width, source_height),
+            watermark_opacity,
+            &watermark_rect).convertToFormat(QImage::Format_RGBA8888);
+        if (!wm_img.isNull() && !watermark_rect.isEmpty()) {
+            export_watermark_path_ = QDir(export_temp_dir_.path()).filePath(
+                QStringLiteral("watermark-%1.rgba").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+            QFile wm_file(export_watermark_path_);
+            if (!wm_file.open(QIODevice::WriteOnly) ||
+                wm_file.write(reinterpret_cast<const char*>(wm_img.constBits()),
+                              static_cast<qint64>(wm_img.sizeInBytes())) !=
+                    static_cast<qint64>(wm_img.sizeInBytes()) || !wm_file.flush()) {
+                wm_file.close();
+                QFile::remove(export_watermark_path_);
+                export_watermark_path_.clear();
+                watermark_rect = QRect{};
+            } else {
+                wm_file.close();
+            }
+        }
+    }
+    const bool has_watermark = !export_watermark_path_.isEmpty() && !watermark_rect.isEmpty();
+
     const QString raw_size = QStringLiteral("%1x%2").arg(export_frame_width_).arg(export_band_height_);
     const QString filter = videoExportFilter(export_frame_width_, export_video_height_, fps_rational,
-                                             use_coreimage, include_export_effects);
+                                             use_coreimage, include_export_effects, watermark_rect);
     QStringList args{QStringLiteral("-nostdin"), QStringLiteral("-y"), QStringLiteral("-hide_banner")};
 #ifdef Q_OS_MACOS
     args << QStringLiteral("-hwaccel") << QStringLiteral("auto");
@@ -6863,6 +6999,14 @@ void MainWindow::exportVideoWithRhythm() {
             << QStringLiteral("-framerate") << fps_rational
             << QStringLiteral("-i") << export_backdrop_overlay_path_;
     }
+    if (has_watermark) {
+        args << QStringLiteral("-stream_loop") << QStringLiteral("-1")
+            << QStringLiteral("-f") << QStringLiteral("rawvideo")
+            << QStringLiteral("-pixel_format") << QStringLiteral("rgba")
+            << QStringLiteral("-video_size") << QStringLiteral("%1x%2").arg(watermark_rect.width()).arg(watermark_rect.height())
+            << QStringLiteral("-framerate") << fps_rational
+            << QStringLiteral("-i") << export_watermark_path_;
+    }
     args
         << QStringLiteral("-f") << QStringLiteral("rawvideo")
         << QStringLiteral("-pixel_format") << QStringLiteral("rgba")
@@ -6872,8 +7016,9 @@ void MainWindow::exportVideoWithRhythm() {
     if (use_custom_audio) {
         args << QStringLiteral("-i") << custom_export_audio;
     }
+    const int custom_audio_input_idx = 1 + (include_export_effects ? 1 : 0) + (has_watermark ? 1 : 0) + 1;
     const QString audio_map_spec = use_custom_audio
-        ? QStringLiteral("%1:a:0").arg(include_export_effects ? 3 : 2)
+        ? QStringLiteral("%1:a:0").arg(custom_audio_input_idx)
         : QStringLiteral("0:a?");
     args << QStringLiteral("-filter_complex") << filter
          << QStringLiteral("-map") << QStringLiteral("[v]") << QStringLiteral("-map") << audio_map_spec
@@ -6902,6 +7047,7 @@ void MainWindow::exportVideoWithRhythm() {
     export_timeline_->setDocument(document_.get(), video_start_, document_->fps(), fps, player_->duration());
     export_timeline_->copyDisplayStateFrom(*timeline_);
     export_timeline_->setCleanPresentation(true);
+    export_timeline_->setOnlyPopulatedTracks(only_populated_tracks);
     export_timeline_->ensurePolished();
     export_timeline_->hide();
     if (!export_frame_timer_) {
@@ -7002,6 +7148,10 @@ void MainWindow::finishVideoExport(int exit_code, QProcess::ExitStatus status) {
     if (!export_backdrop_overlay_path_.isEmpty()) {
         QFile::remove(export_backdrop_overlay_path_);
         export_backdrop_overlay_path_.clear();
+    }
+    if (!export_watermark_path_.isEmpty()) {
+        QFile::remove(export_watermark_path_);
+        export_watermark_path_.clear();
     }
     const bool success = exit_code == 0 && status == QProcess::NormalExit;
     if (export_timeline_) {

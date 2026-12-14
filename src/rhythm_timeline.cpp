@@ -443,6 +443,14 @@ void RhythmTimelineWidget::setCleanPresentation(bool enabled) {
     update();
 }
 
+void RhythmTimelineWidget::setOnlyPopulatedTracks(bool enabled) {
+    if (only_populated_tracks_ == enabled) return;
+    only_populated_tracks_ = enabled;
+    cached_lanes_pixmap_ = QPixmap{};
+    cached_sidebar_pixmap_ = QPixmap{};
+    update();
+}
+
 void RhythmTimelineWidget::setSplitHandler(std::function<void(int)> handler) {
     split_handler_ = std::move(handler);
 }
@@ -1144,7 +1152,29 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
     const int w = width();
     const int h = height();
     const int plot_width = std::max(1, w - left_margin - right_margin);
-    const int lane_height = std::max(1, (h - ruler_height) / 4);
+    std::vector<int> visible_tracks;
+    if (only_populated_tracks_ && document_) {
+        std::array<bool, 4> has_text{};
+        for (const auto& cl : cached_lines_) {
+            if (cl.track < 0 || cl.track > 3) continue;
+            for (const auto& cue : cl.cues) {
+                if (!cue.text.trimmed().isEmpty()) {
+                    has_text[static_cast<std::size_t>(cl.track)] = true;
+                    break;
+                }
+            }
+        }
+        for (int t = 0; t < 4; ++t) {
+            if (has_text[static_cast<std::size_t>(t)]) visible_tracks.push_back(t);
+        }
+    }
+    if (visible_tracks.empty()) visible_tracks = {0, 1, 2, 3};
+    std::array<int, 4> track_slot{-1, -1, -1, -1};
+    for (int slot = 0; slot < static_cast<int>(visible_tracks.size()); ++slot) {
+        track_slot[static_cast<std::size_t>(visible_tracks[static_cast<std::size_t>(slot)])] = slot;
+    }
+    const int lane_count = static_cast<int>(visible_tracks.size());
+    const int lane_height = std::max(1, (h - ruler_height) / lane_count);
     const qreal cursor_x = left_margin + plot_width * cursor_fraction;
     const qreal px_per_ms = static_cast<qreal>(plot_width) / static_cast<qreal>(std::max<qint64>(1, visible_duration_ms_));
     const qreal visible_start_ms_f = static_cast<qreal>(playhead_ms_) - visible_duration_ms_ * cursor_fraction;
@@ -1185,10 +1215,11 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
             QPainter lp(&lanes_pm);
             lp.setRenderHint(QPainter::Antialiasing, false);
             lp.fillRect(QRect(left_margin, 0, w - left_margin, ruler_height), ruler_bg);
-            for (int track = 0; track < 4; ++track) {
-                const int y = ruler_height + track * lane_height;
+            for (int slot = 0; slot < lane_count; ++slot) {
+                const int track = visible_tracks[static_cast<std::size_t>(slot)];
+                const int y = ruler_height + slot * lane_height;
                 const bool selected = track == effective_sel_track;
-                if (selected || (track % 2 == 0)) {
+                if (selected || (slot % 2 == 0)) {
                     lp.fillRect(QRect(left_margin, y, w - left_margin, lane_height),
                                 selected ? QColor(QStringLiteral("#18181C")) : QColor(QStringLiteral("#141417")));
                 }
@@ -1224,12 +1255,13 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
                 QStringLiteral("Piste 1"), QStringLiteral("Piste 2"),
                 QStringLiteral("Piste 3"), QStringLiteral("Piste 4")};
             sp.setFont(track_font_);
-            for (int track = 0; track < 4; ++track) {
-                const int y = ruler_height + track * lane_height;
+            for (int slot = 0; slot < lane_count; ++slot) {
+                const int track = visible_tracks[static_cast<std::size_t>(slot)];
+                const int y = ruler_height + slot * lane_height;
                 const bool selected = track == effective_sel_track;
                 const QColor header_bg = selected
                     ? QColor(QStringLiteral("#1E1E23"))
-                    : (track % 2 ? QColor(QStringLiteral("#141417")) : QColor(QStringLiteral("#16161A")));
+                    : (slot % 2 ? QColor(QStringLiteral("#141417")) : QColor(QStringLiteral("#16161A")));
                 sp.fillRect(QRect(0, y, left_margin, lane_height), header_bg);
                 if (selected) {
                     sp.fillRect(QRect(0, y, 2, lane_height), QColor(QStringLiteral("#E4E4E7")));
@@ -1243,9 +1275,9 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
                             Qt::AlignVCenter | Qt::AlignLeft,
                             kTrackTitles[static_cast<std::size_t>(track)]);
             }
-            if (ruler_height + 4 * lane_height < h) {
-                sp.fillRect(QRect(0, ruler_height + 4 * lane_height + 1, left_margin,
-                                  h - (ruler_height + 4 * lane_height + 1)),
+            if (ruler_height + lane_count * lane_height < h) {
+                sp.fillRect(QRect(0, ruler_height + lane_count * lane_height + 1, left_margin,
+                                  h - (ruler_height + lane_count * lane_height + 1)),
                             QColor(QStringLiteral("#141417")));
             }
             sp.setPen(QColor(QStringLiteral("#26262B")));
@@ -1320,11 +1352,13 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
         for (int line_index = 0; line_index < static_cast<int>(cached_lines_.size()); ++line_index) {
             auto& line = cached_lines_[static_cast<std::size_t>(line_index)];
             if (line.track < 0 || line.track > 3) continue;
+            const int slot = track_slot[static_cast<std::size_t>(line.track)];
+            if (slot < 0) continue;
             if (!line.dynamic_bounds && (line.max_ms < visible_start_ms || line.min_ms > visible_end_ms)) {
                 continue;
             }
 
-            const int lane_y = ruler_height + line.track * lane_height;
+            const int lane_y = ruler_height + slot * lane_height;
             const bool selected = !clean_presentation_ &&
                 (line_index == selected_line_ ||
                  std::find(extra_selected_lines_.begin(), extra_selected_lines_.end(), line_index) != extra_selected_lines_.end());
@@ -1351,7 +1385,7 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
                 const QSize target_block_size(block_w, block_height);
 
                 if (!is_editing) {
-                    const bool can_cache = block_w <= 3072 && block_height <= 512;
+                    const bool can_cache = block_w <= 3072 && block_height <= 1024;
                     if (can_cache) {
                         if (cue.cached_content_pixmap.isNull() ||
                             cue.cached_block_size != target_block_size ||

@@ -1,6 +1,7 @@
 #pragma once
 #include <QColor>
 #include <QImage>
+#include <QImageReader>
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPointF>
@@ -21,6 +22,64 @@ inline QSize fullscreenBackdropSize(QSize canvas, qreal device_pixel_ratio = 1.0
 
 inline int fullscreenBackdropBlurRadius(int target_width) {
     return std::clamp(target_width / 110, 2, 16);
+}
+
+inline QRect fittedSourceVideoRect(QSize canvas, QSize source) {
+    if (canvas.isEmpty()) return {};
+    if (source.isEmpty()) return QRect(QPoint(0, 0), canvas);
+    const qreal scale = std::min(canvas.width() / static_cast<qreal>(source.width()),
+                                 canvas.height() / static_cast<qreal>(source.height()));
+    const QSize fitted(std::max(1, qRound(source.width() * scale)),
+                       std::max(1, qRound(source.height() * scale)));
+    return QRect((canvas.width() - fitted.width()) / 2,
+                 (canvas.height() - fitted.height()) / 2,
+                 fitted.width(), fitted.height());
+}
+
+// Renders a strictly square watermark image with configurable opacity (0-100%)
+// anchored flush in the bottom-right corner of the fitted source video rectangle.
+inline QImage renderSquareCornerWatermark(const QString& image_path, QSize canvas, QSize source,
+                                          int opacity_percent, QRect* out_rect = nullptr) {
+    if (out_rect) *out_rect = QRect{};
+    if (image_path.isEmpty() || canvas.isEmpty()) return {};
+    const QRect frame_rect = fittedSourceVideoRect(canvas, source);
+    if (frame_rect.isEmpty()) return {};
+
+    const int min_dim = std::min(frame_rect.width(), frame_rect.height());
+    const int side = std::clamp(qRound(min_dim * 0.085), 24, std::max(24, min_dim / 3));
+
+    QImageReader reader(image_path);
+    reader.setAutoTransform(true);
+    const QSize orig_size = reader.size();
+    if (reader.supportsOption(QImageIOHandler::ScaledSize) && orig_size.isValid() && !orig_size.isEmpty()) {
+        reader.setScaledSize(orig_size.scaled(side, side, Qt::KeepAspectRatio));
+    }
+    QImage loaded = reader.read();
+    if (loaded.isNull()) return {};
+
+    QImage square(side, side, QImage::Format_RGBA8888);
+    if (square.isNull()) return {};
+    square.fill(Qt::transparent);
+
+    const QImage scaled = (loaded.size() == QSize(side, side))
+        ? loaded
+        : loaded.scaled(side, side, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    const int dx = (side - scaled.width()) / 2;
+    const int dy = (side - scaled.height()) / 2;
+
+    QPainter painter(&square);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.setOpacity(std::clamp(opacity_percent, 0, 100) / 100.0);
+    painter.drawImage(dx, dy, scaled);
+    painter.end();
+
+    if (out_rect) {
+        *out_rect = QRect(frame_rect.x() + frame_rect.width() - side,
+                          frame_rect.y() + frame_rect.height() - side,
+                          side, side);
+    }
+    return square;
 }
 
 // Shared by the fullscreen canvas and video export so dimming, vignette,

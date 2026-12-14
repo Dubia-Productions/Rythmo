@@ -69,6 +69,32 @@ int main(int argc, char** argv) {
     }
     qInfo() << "PASS fullscreen/export share the narrow shadow and vignette overlay";
 
+    // Watermark must be strictly square, flush in the bottom-right corner of the
+    // fitted source video rectangle, and respect configured opacity.
+    {
+        QTemporaryDir wm_dir;
+        if (!wm_dir.isValid()) return 1;
+        const QString png_path = wm_dir.filePath(QStringLiteral("logo.png"));
+        QImage logo(64, 32, QImage::Format_RGBA8888);
+        logo.fill(QColor(255, 255, 255, 255));
+        if (!logo.save(png_path, "PNG")) return 1;
+        QRect wm_rect;
+        const QImage wm = rythmo::renderSquareCornerWatermark(
+            png_path, QSize(1920, 648), QSize(1280, 720), 50, &wm_rect);
+        const QRect fitted = rythmo::fittedSourceVideoRect(QSize(1920, 648), QSize(1280, 720));
+        if (wm.isNull() || wm.width() != wm.height() || wm_rect.width() != wm_rect.height() ||
+            wm_rect.right() != fitted.right() || wm_rect.bottom() != fitted.bottom()) {
+            qCritical() << "Watermark square/corner geometry failed" << wm.size() << wm_rect << fitted;
+            return 1;
+        }
+        const int center_alpha = qAlpha(wm.pixel(wm.width() / 2, wm.height() / 2));
+        if (center_alpha < 110 || center_alpha > 145) {
+            qCritical() << "Watermark opacity check failed" << center_alpha;
+            return 1;
+        }
+        qInfo() << "PASS square bottom-right watermark geometry & opacity:" << wm_rect;
+    }
+
     const QString ffmpeg = QStandardPaths::findExecutable("ffmpeg");
     const QString ffprobe = QStandardPaths::findExecutable("ffprobe");
     if (ffmpeg.isEmpty() || ffprobe.isEmpty()) { qInfo() << "SKIP: FFmpeg/ffprobe unavailable"; return 77; }
@@ -202,6 +228,39 @@ int main(int argc, char** argv) {
     eof_args << "-c:v" << "ffv1" << eof_file;
     if (!run(ffmpeg, eof_args, result) || !verify(eof_file, {1280,720}, -1)) { qCritical() << "EOF/loop export test failed" << result; return 1; }
     qInfo() << "PASS overlay loop stops at source EOF with 60fps output";
+
+    // Watermark filter graph verification (both with effects and plain)
+    {
+        const QString wm_png = dir.filePath("wm.png");
+        QImage wm_src(48, 48, QImage::Format_RGBA8888);
+        wm_src.fill(Qt::white);
+        if (!wm_src.save(wm_png, "PNG")) return 1;
+        QRect wm_rect;
+        const QImage wm_rgba = rythmo::renderSquareCornerWatermark(
+            wm_png, QSize(1280, 432), QSize(640, 360), 75, &wm_rect).convertToFormat(QImage::Format_RGBA8888);
+        const QString wm_raw = dir.filePath("wm.rgba");
+        QFile wf(wm_raw);
+        if (wm_rgba.isNull() || wm_rect.isEmpty() || !wf.open(QIODevice::WriteOnly) ||
+            wf.write(reinterpret_cast<const char*>(wm_rgba.constBits()), static_cast<qint64>(wm_rgba.sizeInBytes())) !=
+                static_cast<qint64>(wm_rgba.sizeInBytes())) return 1;
+        wf.close();
+        for (bool fx : {false, true}) {
+            QStringList wm_args{"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=0.1"};
+            if (fx) {
+                wm_args << "-stream_loop" << "-1" << "-f" << "rawvideo" << "-pixel_format" << "rgba"
+                        << "-video_size" << "1280x432" << "-framerate" << "60/1" << "-i" << eof_overlay;
+            }
+            wm_args << "-stream_loop" << "-1" << "-f" << "rawvideo" << "-pixel_format" << "rgba"
+                    << "-video_size" << QStringLiteral("%1x%2").arg(wm_rect.width()).arg(wm_rect.height())
+                    << "-framerate" << "60/1" << "-i" << wm_raw
+                    << "-f" << "lavfi" << "-i" << "color=c=black:s=1280x288:r=60:d=0.1"
+                    << "-filter_complex" << rythmo::videoExportFilter(1280, 432, "60/1", false, fx, wm_rect)
+                    << "-map" << "[v]" << "-frames:v" << "1" << "-f" << "null" << "-";
+            if (!run(ffmpeg, wm_args, result)) { qCritical() << "Watermark filter test failed" << fx << result; return 1; }
+        }
+        qInfo() << "PASS watermark filter graph (effects & plain)";
+    }
 
     // Exercise real installed engines. Unavailable GPU drivers must fail the
     // same real-encode probe as the menu, even if FFmpeg lists that encoder.

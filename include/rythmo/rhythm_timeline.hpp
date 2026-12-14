@@ -79,6 +79,7 @@ public:
     void setZoomChangedHandler(std::function<void(qint64)> handler);
     void setTextFont(const QFont& font);
     void setCleanPresentation(bool enabled);
+    void setOnlyPopulatedTracks(bool enabled);
     void navigateToAdjacentCue(int direction);
     void stepFrame(int direction);
     void zoomIn();
@@ -209,6 +210,7 @@ private:
     qint64 resize_start_position_ms_{};
     bool scrubbing_playhead_{};
     bool clean_presentation_{};
+    bool only_populated_tracks_{};
     int scrub_start_x_{};
     qint64 scrub_start_position_ms_{};
     qint64 visible_duration_ms_{8000};

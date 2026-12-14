@@ -67,14 +67,24 @@ inline QStringList videoExportCodecArguments(const QString& encoder, int width =
 // Shared by the export pipeline and its real FFmpeg integration tests.
 inline QString videoExportFilter(int width, int video_height,
                                  const QString& fps_rational, bool use_coreimage = false,
-                                 bool include_effects = true) {
+                                 bool include_effects = true,
+                                 const QRect& watermark_rect = {}) {
     const QString video_size = QStringLiteral("%1:%2").arg(width).arg(video_height);
+    const bool has_watermark = !watermark_rect.isEmpty();
     if (!include_effects) {
+        if (!has_watermark) {
+            return QStringLiteral(
+                "[0:v]scale=%1:force_original_aspect_ratio=decrease,format=rgba,"
+                "pad=%1:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p,fps=%2[v0];"
+                "[1:v]format=yuv420p[v1];[v0][v1]vstack=inputs=2:shortest=1[v]")
+                .arg(video_size, fps_rational);
+        }
         return QStringLiteral(
             "[0:v]scale=%1:force_original_aspect_ratio=decrease,format=rgba,"
-            "pad=%1:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p,fps=%2[v0];"
-            "[1:v]format=yuv420p[v1];[v0][v1]vstack=inputs=2:shortest=1[v]")
-            .arg(video_size, fps_rational);
+            "pad=%1:(ow-iw)/2:(oh-ih)/2:color=black[vbase];"
+            "[vbase][1:v]overlay=x=%2:y=%3:format=auto:shortest=1,setsar=1,format=yuv420p,fps=%4[v0];"
+            "[2:v]format=yuv420p[v1];[v0][v1]vstack=inputs=2:shortest=1[v]")
+            .arg(video_size, QString::number(watermark_rect.x()), QString::number(watermark_rect.y()), fps_rational);
     }
     const QSize background_size = fullscreenBackdropSize(QSize(width, video_height));
     const QString background_video_size = QStringLiteral("%1:%2")
@@ -92,17 +102,30 @@ inline QString videoExportFilter(int width, int video_height,
         : background_fit + QStringLiteral(",format=gbrp,boxblur=luma_radius=") + QString::number(blur_radius)
             + QStringLiteral(":luma_power=3:chroma_radius=") + QString::number(blur_radius)
             + QStringLiteral(":chroma_power=3,scale=") + video_size + QStringLiteral(":flags=bilinear");
+    if (!has_watermark) {
+        return QStringLiteral(
+            // Keep the expensive video filters at the source cadence; upsample only
+            // the completed picture to 60 fps before stacking the 60 fps rhythm band.
+            "[0:v]split=2[bgsrc][fgsrc];"
+            "[bgsrc]%3[bgblur];"
+            "[bgblur][1:v]overlay=x=0:y=0:format=auto:shortest=1[bg];"
+            "[fgsrc]scale=%2:force_original_aspect_ratio=decrease,format=rgba,"
+            "pad=%2:(ow-iw)/2:(oh-ih)/2:color=black@0[fg];"
+            "[bg][fg]overlay=x=0:y=0:format=auto,setsar=1,format=yuv420p,fps=%1[v0];"
+            "[2:v]format=yuv420p[v1];[v0][v1]vstack=inputs=2:shortest=1[v]")
+            .arg(fps_rational, video_size, background_effects);
+    }
     return QStringLiteral(
-        // Keep the expensive video filters at the source cadence; upsample only
-        // the completed picture to 60 fps before stacking the 60 fps rhythm band.
         "[0:v]split=2[bgsrc][fgsrc];"
         "[bgsrc]%3[bgblur];"
         "[bgblur][1:v]overlay=x=0:y=0:format=auto:shortest=1[bg];"
         "[fgsrc]scale=%2:force_original_aspect_ratio=decrease,format=rgba,"
         "pad=%2:(ow-iw)/2:(oh-ih)/2:color=black@0[fg];"
-        "[bg][fg]overlay=x=0:y=0:format=auto,setsar=1,format=yuv420p,fps=%1[v0];"
-        "[2:v]format=yuv420p[v1];[v0][v1]vstack=inputs=2:shortest=1[v]")
-        .arg(fps_rational, video_size, background_effects);
+        "[bg][fg]overlay=x=0:y=0:format=auto[vbase];"
+        "[vbase][2:v]overlay=x=%4:y=%5:format=auto:shortest=1,setsar=1,format=yuv420p,fps=%1[v0];"
+        "[3:v]format=yuv420p[v1];[v0][v1]vstack=inputs=2:shortest=1[v]")
+        .arg(fps_rational, video_size, background_effects,
+             QString::number(watermark_rect.x()), QString::number(watermark_rect.y()));
 }
 
 } // namespace rythmo
