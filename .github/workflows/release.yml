@@ -138,9 +138,10 @@ jobs:
           & $deployPath --release --multimedia --multimediawidgets (Join-Path $app 'Rythmo.exe')
           if ($LASTEXITCODE -ne 0) { throw 'windeployqt failed.' }
           $target = if ($arch -eq 'x64') { 'win64' } else { 'winarm64' }
-          $archiveName = "ffmpeg-n9.0-latest-$target-gpl-9.0.zip"
           $release = Invoke-RestMethod 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest'
-          $archiveAsset = $release.assets | Where-Object name -eq $archiveName | Select-Object -First 1
+          $archiveAsset = $release.assets | Where-Object { $_.name -match "^ffmpeg-n9\.\d+-latest-$target-gpl-9\.\d+\.zip$" } | Sort-Object name -Descending | Select-Object -First 1
+          if (-not $archiveAsset) { $archiveAsset = $release.assets | Where-Object name -eq "ffmpeg-master-latest-$target-gpl.zip" | Select-Object -First 1 }
+          $archiveName = if ($archiveAsset) { $archiveAsset.name } else { "ffmpeg-n9-latest-$target-gpl.zip" }
           $checksumsAsset = $release.assets | Where-Object name -eq 'checksums.sha256' | Select-Object -First 1
           if (-not $archiveAsset -or -not $checksumsAsset) { throw "Static FFmpeg package unavailable: $archiveName" }
           $ffmpegTemp = Join-Path $env:RUNNER_TEMP "ffmpeg-$arch"
@@ -266,9 +267,10 @@ jobs:
           chmod 755 "$app_dir/Rythmo"
           printf '[Paths]\nPlugins=plugins\nLibraries=lib\n' > "$app_dir/qt.conf"
 
-          archive_name="ffmpeg-n9.0-latest-$ffmpeg_target-gpl-9.0.tar.xz"
           release_json="$(curl -fsSL https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest)"
-          archive_url="$(python3 -c 'import json,sys; n=sys.argv[1]; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d["assets"] if a["name"]==n))' "$archive_name" <<< "$release_json")"
+          archive_info="$(python3 -c 'import json,re,sys; t=sys.argv[1]; d=json.load(sys.stdin); pat=re.compile(rf"^ffmpeg-n9\.\d+-latest-{re.escape(t)}-gpl-9\.\d+\.tar\.xz$"); m=sorted((a for a in d["assets"] if pat.match(a["name"])), key=lambda a:a["name"], reverse=True) or [a for a in d["assets"] if a["name"]==f"ffmpeg-master-latest-{t}-gpl.tar.xz"]; a=m[0]; print(a["name"]+"\t"+a["browser_download_url"])' "$ffmpeg_target" <<< "$release_json")"
+          archive_name="${archive_info%%$'\t'*}"
+          archive_url="${archive_info#*$'\t'}"
           checksum_url="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d["assets"] if a["name"]=="checksums.sha256"))' <<< "$release_json")"
           ffmpeg_temp="$(mktemp -d)"
           curl --fail --location --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 "$archive_url" -o "$ffmpeg_temp/$archive_name"
