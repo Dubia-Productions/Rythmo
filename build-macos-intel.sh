@@ -21,7 +21,30 @@ if ! command -v brew >/dev/null 2>&1; then
   if [ -x /usr/local/bin/brew ]; then eval "$(/usr/local/bin/brew shellenv)"; fi
 fi
 command -v brew >/dev/null 2>&1 || { echo "Homebrew n'a pas pu être installé." >&2; exit 1; }
-brew install cmake expat ffmpeg
+if ! command -v cmake >/dev/null 2>&1; then
+  brew install cmake
+fi
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+  if [ "${CI:-}" = "true" ]; then
+    FF_TEMP="$ROOT/build/tools/ffmpeg-intel"
+    mkdir -p "$FF_TEMP"
+    for tool in ffmpeg ffprobe; do
+      url="https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/$tool.zip"
+      curl --fail --location --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 "$url" -o "$FF_TEMP/$tool.zip"
+      curl --fail --location --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 "$url.sha256" -o "$FF_TEMP/$tool.zip.sha256"
+      expected="$(awk 'NR == 1 { print $1 }' "$FF_TEMP/$tool.zip.sha256")"
+      actual="$(shasum -a 256 "$FF_TEMP/$tool.zip" | awk '{ print $1 }')"
+      [ -n "$expected" ] && [ "$actual" = "$expected" ] || { echo "FFmpeg checksum failed: $tool" >&2; exit 1; }
+      unzip -q -o "$FF_TEMP/$tool.zip" -d "$FF_TEMP/unpack-$tool"
+      bin="$(find "$FF_TEMP/unpack-$tool" -type f -name "$tool" -perm -111 -print -quit)"
+      [ -n "$bin" ] || { echo "Missing $tool binary." >&2; exit 1; }
+      install -m 755 "$bin" "$FF_TEMP/$tool"
+    done
+    export PATH="$FF_TEMP:$PATH"
+  else
+    brew install ffmpeg
+  fi
+fi
 sh "$ROOT/prepare-python-runtime.sh" macos x64
 command -v ffmpeg >/dev/null 2>&1 || { echo "FFmpeg ne s'est pas installé correctement." >&2; exit 1; }
 command -v ffprobe >/dev/null 2>&1 || { echo "ffprobe (fourni avec FFmpeg) est introuvable après l'installation." >&2; exit 1; }
@@ -40,7 +63,9 @@ fi
 [ -n "$QT_CONFIG" ] || { echo "Échec de l’installation du SDK Qt 6.8.3 macOS." >&2; exit 1; }
 QT_PREFIX=${QT_CONFIG%/lib/cmake/Qt6/Qt6Config.cmake}
 export CMAKE_PREFIX_PATH="$QT_PREFIX${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+MACOS_SDK=$(xcrun --show-sdk-path)
 cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DRYTHMO_VERSION=${RYTHMO_VERSION:-0.5.0-dev}" -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+  "-DEXPAT_INCLUDE_DIR=$MACOS_SDK/usr/include" "-DEXPAT_LIBRARY=$MACOS_SDK/usr/lib/libexpat.tbd" \
   "-DRYTHMO_PYTHON_RUNTIME_ARCHIVE=$ROOT/build/tools/python-runtime/macos-x64.tar.gz"
 cmake --build "$BUILD_DIR" --parallel
 ctest --test-dir "$BUILD_DIR" --output-on-failure
