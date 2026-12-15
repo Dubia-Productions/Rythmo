@@ -485,19 +485,25 @@ QRectF RhythmTimelineWidget::cueBlockRectF(const CachedCue& cue, int track) cons
 
 QRectF RhythmTimelineWidget::cueTextRectF(const QRectF& block) const {
     const qreal role_band = block.height() >= 42.0
-        ? std::clamp(block.height() * 0.16, 16.0, 36.0)
+        ? std::clamp(block.height() * 0.16, 16.0, 26.0)
         : 12.0;
     return block.adjusted(10.0, role_band, -10.0, -4.0);
 }
 
 int RhythmTimelineWidget::uniformPixelSize(int block_height, int row_count) const {
     const int role_band = block_height >= 42
-        ? std::clamp(qRound(block_height * 0.16), 16, 36)
+        ? std::clamp(qRound(block_height * 0.16), 16, 26)
         : 12;
     const int single_h = std::max(8, block_height - role_band - 4);
-    // Strict constant vertical font size across ALL cues on the band, scaling
-    // proportionally when fewer tracks occupy the full band height.
-    const int uniform_px = std::clamp(qRound(single_h * 0.56), 12, std::max(40, single_h));
+    // Anchor the max vertical font size to 1.42x the 4-track baseline at this
+    // widget size so 1- or 2-track exports stay readable without stretching tall/thin.
+    const int four_track_lane_h = std::max(1, (height() - ruler_height) / 4);
+    const int four_track_block_h = std::max(22, four_track_lane_h - 8);
+    const int four_track_role = four_track_block_h >= 42 ? 16 : 12;
+    const int four_track_single_h = std::max(8, four_track_block_h - four_track_role - 4);
+    const int four_track_px = std::max(12, qRound(four_track_single_h * 0.56));
+    const int max_px = std::max(40, qRound(four_track_px * 1.42));
+    const int uniform_px = std::clamp(qRound(single_h * 0.56), 12, max_px);
     if (row_count <= 1) return uniform_px;
     const int multi_max = std::max(11, static_cast<int>(std::floor(single_h * 0.84 / row_count)));
     return std::min(uniform_px, multi_max);
@@ -1423,11 +1429,11 @@ void RhythmTimelineWidget::paintEvent(QPaintEvent*) {
                             pm_p.setClipRect(QRectF(6.0, 1.0, std::max(1, block_w - 10), std::max(1, block_height - 3)));
                             if (block_w >= 36) {
                                 const qreal role_h = block_height >= 42
-                                    ? std::clamp(block_height * 0.16, 16.0, 36.0)
+                                    ? std::clamp(block_height * 0.16, 16.0, 26.0)
                                     : 12.0;
                                 QFont rf = role_font_;
                                 if (role_h > 18.0) {
-                                    rf.setPixelSize(std::clamp(qRound(role_h * 0.68), 12, 24));
+                                    rf.setPixelSize(std::clamp(qRound(role_h * 0.68), 12, 18));
                                 }
                                 pm_p.setFont(rf);
                                 pm_p.setPen(blend_color(QColor(QStringLiteral("#B4B4BE")), line.role_color, 0.35));
